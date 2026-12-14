@@ -8,8 +8,9 @@ Book Manager is a self-hosted Flask app that downloads image-based books (galler
 
 ## Commands
 
-There is no test suite, linter, or build step for the Python code.
+There is no linter or build step for the Python code.
 
+- **Tests:** `pip install -r requirements-dev.txt`, then `python -m pytest` (single file: `python -m pytest tests/test_downloader.py`; single test: `python -m pytest tests/test_downloader.py::TestScanTorrents::test_finished_torrent_completes_book`). No Docker, Redis, DB server or qBittorrent needed: `tests/conftest.py` sets env vars *before* importing `modules` (config is read at import), uses a fresh SQLite schema per test, swaps the Redis session for cookie sessions, and replaces `downloader.qbt_client` / `downloader.requests` with fakes (`qbt`, `http` fixtures). Known, not-yet-fixed bugs are `@pytest.mark.xfail` with `xfail_strict = true`: fixing one makes its test XPASS and fail, so remove the marker in the same change.
 - **Full stack (production-like):** `docker compose up -d` — runs qBittorrent, the app image `littleorange666/book_manager:<version>`, MariaDB and Redis. Needs a `.env` with `WEBUI_PASSWORD`, `ADMIN_KEY`, `DB_PASSWORD`, `DB_ROOT_PASSWORD`, `FLASK_SECRET_KEY`, `BOOK_PATH`, `SEED_PATH`, optional `DOWNLOAD_AUTH`. App is exposed on host port 6756.
 - **Local dev run:** `python tools/test_run.py` — stops the main compose stack, starts `docker-compose-test.yml` (qBittorrent + MariaDB only, no Redis), then runs `main.py` on port 6756 with env pointing at localhost. Requires `python-dotenv` (not in requirements.txt) and a Redis on localhost (sessions are Redis-backed).
 - **First-time setup:** `python3 init.py` — spins up a temporary qBittorrent container to set the WebUI password, then `docker compose up -d`.
