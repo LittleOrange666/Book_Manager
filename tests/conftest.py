@@ -19,7 +19,8 @@ from qbittorrentapi import TorrentState  # noqa: E402
 
 from modules import auth, create_app, fetch, jobs, qbt as qbt_module  # noqa: E402
 from modules.extensions import db  # noqa: E402
-from modules.models import Book, Download  # noqa: E402
+from modules.downloads import prepare_download  # noqa: E402
+from modules.models import Book, Status  # noqa: E402
 from modules.torrents import calculate_torrent_hash  # noqa: E402
 
 ADMIN_KEY = "test-admin-key"
@@ -141,15 +142,20 @@ def make_book_dir(root: Path, dirname: str, files=("1.jpg", "2.jpg"), inner: str
 
 
 def add_book(uid="b1", title="Book", dirname=None, completed=True, source="", torrent_hash="ABC123"):
-    book = Book(uid=uid, title=title, dirname=dirname or f"{uid}_dir", completed=completed,
-                source=source, torrent_hash=torrent_hash)
+    """completed=True: a ready book; completed=False: a not-ready book whose torrent is downloading."""
+    book = Book(uid=uid, title=title, dirname=dirname or f"{uid}_dir", ready=completed,
+                status=Status.COMPLETED if completed else Status.DOWNLOADING, source=source,
+                torrent_hash=torrent_hash)
     db.session.add(book)
     db.session.commit()
     return book
 
 
-def add_download(uid="d1", link="https://api.invalid/d1", wait=0):
-    db.session.add(Download(uid=uid, title="", dirname=f"{uid}_dir", source="", auth="tok", link=link, wait=wait))
+def add_download(uid="d1", link="https://api.invalid/d1", wait=None):
+    """Queue a download for uid (as /api/book/prepare does); `wait` overrides retry_at."""
+    prepare_download(title="", uid=uid, source="", auth="tok", link=link)
+    if wait is not None:
+        get_book(uid).retry_at = wait
     db.session.commit()
 
 

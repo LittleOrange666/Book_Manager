@@ -8,7 +8,7 @@ from conftest import (ADMIN_KEY, FakeResponse, add_book, add_download, get_book,
                       make_torrent)
 from modules import fetch, jobs, library, models
 from modules.extensions import db
-from modules.models import Book, Download
+from modules.models import Book, Status
 from modules.torrents import calculate_torrent_hash, extract_torrent_title
 
 NH_SOURCE = "https://nhentai.net/g/123/"
@@ -80,7 +80,7 @@ class TestFinalize:
         library.finalize(book)
         db.session.commit()
         assert listing(d) == ["1.jpg", "2.jpg", "icon.ico"]
-        assert get_book().completed is True
+        assert get_book().ready is True
 
     def test_flat_files_left_in_place(self, app, book_path):
         d = make_book_dir(book_path, "b1_dir", files=("1.jpg", "2.jpg"))
@@ -124,14 +124,14 @@ class TestScanTorrents:
         add_book(uid="b1", completed=False, torrent_hash="AAAA")
         qbt.add("AAAA", state=state)
         scan()
-        assert get_book().completed is True
+        assert get_book().ready is True
         assert qbt.deleted == ["aaaa"]
 
     def test_downloading_torrent_left_alone(self, app, book_path, qbt):
         add_book(uid="b1", completed=False, torrent_hash="AAAA")
         qbt.add("AAAA", state="downloading")
         scan()
-        assert get_book().completed is False and not qbt.deleted
+        assert get_book().ready is False and not qbt.deleted
 
     def test_missing_torrent_removes_book(self, app, book_path, qbt):
         add_book(uid="b1", completed=False, torrent_hash="AAAA")
@@ -161,8 +161,8 @@ class TestScanTorrents:
         qbt.add("AAAA", state="uploading")
         qbt.add("BBBB", state="uploading")
         scan()
-        assert get_book("b1").completed is True
-        assert get_book("b2").completed is True
+        assert get_book("b1").ready is True
+        assert get_book("b2").ready is True
 
     def test_finalize_error_does_not_abort_other_books(self, app, book_path, qbt, monkeypatch):
         make_book_dir(book_path, "b1_dir", inner="Name")
@@ -180,7 +180,7 @@ class TestScanTorrents:
 
         monkeypatch.setattr(library, "finalize", flaky)
         scan()
-        assert get_book("b1").completed is True
+        assert get_book("b1").ready is True
         assert (book_path / "b2_dir" / "icon.ico").exists()
 
     def test_stalled_torrent_force_downloaded(self, app, book_path, qbt, http):
@@ -191,7 +191,7 @@ class TestScanTorrents:
         scan(jobs.BREAK_THRESHOLD - 1)
         assert not http.calls
         scan()
-        assert get_book().completed is True
+        assert get_book().ready is True
         assert listing(book_path / "b1_dir") == ["1.jpg", "2.jpg", "icon.ico"]
         assert "aaaa" in qbt.deleted
 
@@ -228,7 +228,7 @@ class TestScanDownloads:
         add_download()
         route_torrent(http)
         scan_downloads()
-        assert Download.query.count() == 0
+        assert Book.query.filter_by(status=Status.QUEUED).count() == 0
         assert get_book("d1").title == "From API"
         assert http.calls[0][2] == {"Authorization": "tok"}
 
@@ -239,7 +239,7 @@ class TestScanDownloads:
         route_torrent(http, "d2")
         scan_downloads()
         assert [c[1] for c in http.calls] == ["https://api.invalid/d1"]
-        assert Download.query.filter_by(uid="d1").one().wait > time.time()
+        assert get_book("d1").retry_at > time.time()
 
     def test_waiting_download_blocks_queue(self, app, book_path, qbt, http):
         add_download("d1", "https://api.invalid/d1", wait=int(time.time()) + 100)
@@ -256,7 +256,7 @@ class TestScanDownloads:
         add_download()
         http.routes[("POST", "https://api.invalid/d1")] = response
         scan_downloads()
-        assert Download.query.one().wait > time.time()
+        assert get_book("d1").retry_at > time.time()
 
     def test_invalid_torrent_backs_off_and_keeps_old_book(self, app, book_path, qbt, http):
         old_dir = make_book_dir(book_path, "d1_old")
@@ -264,8 +264,8 @@ class TestScanDownloads:
         add_download()
         route_torrent(http, torrent=b"not a torrent")
         scan_downloads()
-        assert Download.query.one().wait > time.time()
-        assert old_dir.exists() and get_book("d1").completed is True
+        assert get_book("d1").retry_at > time.time()
+        assert old_dir.exists() and get_book("d1").ready is True
 
     def test_success_replaces_old_book(self, app, book_path, qbt, http):
         old_dir = make_book_dir(book_path, "d1_old")
@@ -274,7 +274,9 @@ class TestScanDownloads:
         route_torrent(http)
         scan_downloads()
         assert not old_dir.exists()
-        assert get_book("d1").completed is False and get_book("d1").dirname == "d1_dir"
+        book = get_book("d1")
+        assert (book.ready, book.status) == (False, Status.DOWNLOADING)
+        assert book.dirname.startswith("d1_") and book.dirname != "d1_old"
 
 
 # ---------------------------------------------------------------- upload edge cases / startup helpers
@@ -291,7 +293,7 @@ def test_failed_reupload_keeps_old_book(client, qbt, book_path):
     res = upload(client, {"uid": "b1", "file": (io.BytesIO(make_torrent()), "x.torrent")})
     assert res.status_code == 502
     assert old_dir.exists()
-    assert get_book("b1").completed is True
+    assert get_book("b1").ready is True
 
 
 def test_invalid_torrent_upload_400(client, qbt, book_path):
@@ -318,7 +320,7 @@ def test_clean_uncompleted(app, book_path, qbt):
     qbt.add("BBBB", state="downloading")
     qbt.add("CCCC", state="downloading")
     assert jobs.run_cycle(jobs.clean_uncompleted)
-    assert get_book("done").completed is True
+    assert get_book("done").ready is True
     assert get_book("stale") is None and not stale_dir.exists()
     assert not qbt.torrents
 

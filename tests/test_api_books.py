@@ -4,7 +4,7 @@ import pytest
 
 from conftest import ADMIN_KEY, add_book, make_book_dir, make_torrent
 from modules.extensions import db
-from modules.models import Book, Download
+from modules.models import Book, Status
 from modules.torrents import calculate_torrent_hash
 
 
@@ -22,7 +22,7 @@ class TestIndex:
         for i in range(3):
             add_book(uid=f"b{i}")
         add_book(uid="pending", completed=False)
-        db.session.add(Download(uid="d1", title="", dirname="d", source="", auth="", link="l", wait=0))
+        db.session.add(Book(uid="d1", title="", ready=False, status=Status.QUEUED, link="l", auth="a"))
         db.session.commit()
         data = user_client.get("/api/index").get_json()
         assert [b["uid"] for b in data["books"]] == ["b2", "b1", "b0"]
@@ -83,7 +83,7 @@ class TestUpload:
         torrent = make_torrent(name="Torrent Name")
         assert upload(client, torrent=torrent, admin_key=ADMIN_KEY, source="src").status_code == 200
         book = Book.query.filter_by(uid="b1").one()
-        assert book.completed is False
+        assert (book.ready, book.status) == (False, Status.DOWNLOADING)
         assert book.title == "Torrent Name"  # taken from the torrent when no title is given
         assert book.dirname.startswith("b1_")
         assert book.torrent_hash == calculate_torrent_hash(torrent)
@@ -96,7 +96,7 @@ class TestUpload:
         assert upload(client, admin_key=ADMIN_KEY, title="New").status_code == 200
         assert not old_dir.exists()
         book = Book.query.filter_by(uid="b1").one()
-        assert (book.title, book.completed) == ("New", False)
+        assert (book.title, book.ready) == ("New", False)
 
     def test_reupload_replaces_pending_torrent(self, client, qbt, book_path):
         qbt.add("OLDHASH")
@@ -114,7 +114,7 @@ class TestMigrate:
         res = client.put("/api/book", data={"uid": "u", "title": "T", "dirname": "legacy", "admin_key": ADMIN_KEY})
         assert res.status_code == 200
         book = Book.query.filter_by(uid="u").one()
-        assert (book.completed, book.torrent_hash) == (True, "UNKNOWN")
+        assert (book.ready, book.status, book.torrent_hash) == (True, Status.COMPLETED, "UNKNOWN")
 
     def test_missing_dir_and_duplicate(self, client, book_path):
         args = {"uid": "u", "title": "T", "dirname": "legacy", "admin_key": ADMIN_KEY}
@@ -150,6 +150,27 @@ def test_prepare_queues_download_and_keeps_old_book(client, qbt, book_path):
     assert res.status_code == 200
     # the old copy is only replaced once the download actually starts (see test_downloader)
     assert old_dir.exists()
-    assert Book.query.filter_by(uid="b1", completed=True).count() == 1
-    dl = Download.query.filter_by(uid="b1").one()
-    assert (dl.link, dl.auth, dl.title) == ("https://dl.invalid/api", "tok", "")
+    book = Book.query.filter_by(uid="b1").one()
+    assert (book.ready, book.status, book.dirname) == (True, Status.QUEUED, "b1_old")
+    assert (book.link, book.auth) == ("https://dl.invalid/api", "tok")
+
+
+def test_queued_redownload_stays_listed(user_client, qbt, book_path):
+    make_book_dir(book_path, "b1_old")
+    add_book(uid="b1", dirname="b1_old")
+    res = user_client.post("/api/book/prepare", data={
+        "uid": "b1", "link": "https://dl.invalid/api", "auth": "tok", "admin_key": ADMIN_KEY})
+    assert res.status_code == 200
+    data = user_client.get("/api/index").get_json()
+    assert [b["uid"] for b in data["books"]] == ["b1"]
+    assert (data["downloads"], data["download_infos"]) == (0, 1)
+    assert user_client.get("/api/book", query_string={"uid": "b1"}).status_code == 200
+
+
+def test_prepare_drops_running_torrent(client, qbt, book_path):
+    qbt.add("AAAA", state="downloading")
+    add_book(uid="b1", completed=False, torrent_hash="AAAA")
+    client.post("/api/book/prepare", data={"uid": "b1", "link": "l", "auth": "a", "admin_key": ADMIN_KEY})
+    book = Book.query.filter_by(uid="b1").one()
+    assert "aaaa" in qbt.deleted
+    assert (book.status, book.torrent_hash, book.dirname) == (Status.QUEUED, None, None)

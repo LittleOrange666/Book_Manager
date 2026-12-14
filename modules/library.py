@@ -9,7 +9,7 @@ from loguru import logger
 from PIL import Image
 
 from .extensions import db
-from .models import Book
+from .models import Book, Status
 
 IMAGE_EXTS = ("jpg", "jpeg", "png", "gif", "webp")
 TMP_DIR = "TMP_DIR"  # where force downloads are extracted before being lifted into the book dir
@@ -51,12 +51,18 @@ def _inner_dir(path: Path) -> Path | None:
     return None
 
 
+def mark_ready(book: Book):
+    book.ready = True
+    book.status = Status.COMPLETED
+    book.clear_job()
+
+
 def finalize(book: Book):
-    """Turn a finished download into a readable book: flatten the dir, make icon.ico, mark completed.
+    """Turn a finished download into a readable book: flatten the dir, make icon.ico, mark ready.
 
     Tolerates empty or missing directories (logged), so a finished torrent never gets stuck.
     """
-    book.completed = True
+    mark_ready(book)
     path = book_dir(book)
     if path.is_dir():
         inner_dir = _inner_dir(path)
@@ -89,6 +95,8 @@ def extract_zip(content: bytes, target: Path) -> bool:
 
 
 def remove_files(book: Book):
+    if not book.dirname:
+        return
     path = book_dir(book)
     if path.is_dir():
         logger.info(f"Removing files of {book.title} - {book.uid}")
@@ -96,21 +104,28 @@ def remove_files(book: Book):
 
 
 def prune_missing_books() -> int:
-    """Delete completed Book rows whose directory is gone. Returns how many were removed.
+    """Forget ready books whose directory is gone. Returns how many were affected.
 
+    A book with no pending job is deleted; one queued for re-download just stops being ready.
     Skipped entirely when the library dir is missing or empty while books are recorded: that
     usually means the BOOK_PATH volume is not mounted, and pruning would wipe the whole library.
     """
-    books = Book.query.filter_by(completed=True).all()
+    books = Book.query.filter_by(ready=True).all()
     base = root()
     if books and (not base.is_dir() or not any(base.iterdir())):
         logger.error(f"Book directory {base} is missing or empty but {len(books)} books are recorded; "
                      f"skipping cleanup. Is BOOK_PATH mounted?")
         return 0
-    removed = 0
+    affected = 0
     for book in books:
-        if not book_dir(book).is_dir():
+        if book.dirname and book_dir(book).is_dir():
+            continue
+        affected += 1
+        if book.status == Status.COMPLETED:
             logger.info(f"Removing missing book record: {book.title} - {book.uid}")
             db.session.delete(book)
-            removed += 1
-    return removed
+        else:
+            logger.info(f"Files of {book.title} - {book.uid} are gone; keeping its pending download")
+            book.ready = False
+            book.dirname = None
+    return affected

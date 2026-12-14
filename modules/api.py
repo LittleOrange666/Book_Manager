@@ -6,7 +6,7 @@ from werkzeug.datastructures import FileStorage
 from . import auth, downloads, library
 from .auth import is_admin_request, login_required_api
 from .extensions import db
-from .models import Book, Download
+from .models import Book, Status
 
 bp = Blueprint("api", __name__, url_prefix="/api")
 api = Api(bp, title="Book Manager API", description="API for Book Manager", doc="/docs")
@@ -80,8 +80,8 @@ ADMIN_REQUIRED = ({"message": "admin required"}, 403)
 
 def download_counts() -> dict:
     return {
-        "downloads": Book.query.filter_by(completed=False).count(),
-        "download_infos": Download.query.count(),
+        "downloads": Book.query.filter_by(status=Status.DOWNLOADING).count(),
+        "download_infos": Book.query.filter_by(status=Status.QUEUED).count(),
     }
 
 
@@ -94,8 +94,8 @@ class BookPrepare(Resource):
         args = book_prepare_input.parse_args()
         if not is_admin_request(args["admin_key"]):
             return ADMIN_REQUIRED
-        downloads.prepare_download(title=args["title"], uid=args["uid"], dirname=downloads.new_dirname(args["uid"]),
-                                   source=args["source"], auth=args["auth"], link=args["link"])
+        downloads.prepare_download(title=args["title"], uid=args["uid"], source=args["source"], auth=args["auth"],
+                                   link=args["link"])
         db.session.commit()
         return {"message": "Book download prepared"}, 200
 
@@ -111,7 +111,7 @@ class BookResource(Resource):
             return ADMIN_REQUIRED
         try:
             ok = downloads.start_download(file_content=args["file"].read(), title=args["title"], uid=args["uid"],
-                                          dirname=downloads.new_dirname(args["uid"]), source=args["source"])
+                                          source=args["source"])
         except ValueError as e:
             return {"message": f"Invalid torrent file: {e}"}, 400
         if not ok:
@@ -132,7 +132,8 @@ class BookResource(Resource):
             return {"message": "Directory not found"}, 404
         if Book.query.filter_by(uid=args["uid"]).first():
             return {"message": "Book with this UID already exists"}, 409
-        db.session.add(Book(uid=args["uid"], title=args["title"], dirname=dirname, completed=True,
+        db.session.add(Book(uid=args["uid"], title=args["title"], dirname=dirname, ready=True,
+                            status=Status.COMPLETED,
                             source=args["source"], torrent_hash="UNKNOWN"))
         db.session.commit()
         return {"message": "Book migrated successfully"}, 200
@@ -143,7 +144,7 @@ class BookResource(Resource):
     @login_required_api
     def get(self):
         args = book_get_input.parse_args()
-        book = Book.query.filter_by(uid=args["uid"], completed=True).first()
+        book = Book.query.filter_by(uid=args["uid"], ready=True).first()
         if not book:
             return {"message": "Book not found"}, 404
         return {
@@ -160,7 +161,7 @@ class BookResource(Resource):
         args = book_uid_input.parse_args()
         if not is_admin_request(args["admin_key"]):
             return ADMIN_REQUIRED
-        book = Book.query.filter_by(uid=args["uid"], completed=True).first()
+        book = Book.query.filter_by(uid=args["uid"], ready=True).first()
         if not book:
             return {"message": "Book not found"}, 404
         library.remove_files(book)
@@ -179,11 +180,11 @@ class BookPull(Resource):
         args = book_uid_input.parse_args()
         if not is_admin_request(args["admin_key"]):
             return ADMIN_REQUIRED
-        book = Book.query.filter_by(uid=args["uid"], completed=True).first()
+        book = Book.query.filter_by(uid=args["uid"], ready=True).first()
         if not book:
             return {"message": "Book not found"}, 404
-        copy = Book(uid=book.uid, title=book.title, dirname=book.dirname, completed=True, source=book.source,
-                    torrent_hash=book.torrent_hash)
+        columns = [c.key for c in Book.__table__.columns if c.key != "id"]
+        copy = Book(**{key: getattr(book, key) for key in columns})
         db.session.delete(book)
         db.session.flush()
         db.session.add(copy)
@@ -202,12 +203,12 @@ class Index(Resource):
         begin, count = args["begin"], args["count"]
         if begin < 1 or count < 1 or count > 100:
             return {"message": "Invalid parameters"}, 400
-        completed = Book.query.filter_by(completed=True)
-        books = completed.order_by(Book.id.desc()).offset(begin - 1).limit(count).all()
+        ready = Book.query.filter_by(ready=True)
+        books = ready.order_by(Book.id.desc()).offset(begin - 1).limit(count).all()
         return {
             "books": [{"title": b.title, "uid": b.uid, "dirname": b.dirname, "source": b.source} for b in books],
             "length": len(books),
-            "total": completed.count(),
+            "total": ready.count(),
             **download_counts(),
         }, 200
 

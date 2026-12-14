@@ -1,6 +1,5 @@
 """Background jobs: watch qBittorrent and the download queue. All run inside an app context and only
 flush; `run_cycle` commits (or rolls back) once per job."""
-import math
 import time
 from collections import defaultdict
 
@@ -9,7 +8,7 @@ from qbittorrentapi import TorrentState
 
 from . import downloads, fetch, library, qbt
 from .extensions import db
-from .models import Book, Download
+from .models import Book, Status
 
 # Consecutive scans each torrent hash has been stalledDL (the worker is a single process).
 stalled_cnt: dict[str, int] = defaultdict(int)
@@ -35,7 +34,7 @@ def force_download(book: Book) -> bool:
 
 def delete_untracked_torrents():
     """Delete torrents in qBittorrent that no pending book refers to."""
-    tracked = {b.torrent_hash.lower() for b in Book.query.filter_by(completed=False).all() if b.torrent_hash}
+    tracked = {b.torrent_hash.lower() for b in Book.query.filter_by(status=Status.DOWNLOADING).all() if b.torrent_hash}
     for torrent in qbt.client().torrents_info():
         h = torrent.hash.lower()
         if h not in tracked:
@@ -70,7 +69,7 @@ def _try_unstick(has_queued: bool) -> bool:
 
 def scan_torrents():
     client = qbt.client()
-    pending = Book.query.filter_by(completed=False).all()
+    pending = Book.query.filter_by(status=Status.DOWNLOADING).all()
     finished: list[Book] = []
     removed: list[Book] = []
     has_queued = False
@@ -108,8 +107,8 @@ def scan_torrents():
         try:
             library.finalize(book)
         except Exception:
-            logger.exception(f"Error finalizing {book.uid}; keeping it as completed")
-            book.completed = True
+            logger.exception(f"Error finalizing {book.uid}; marking it ready anyway")
+            library.mark_ready(book)
 
     for torrent in client.torrents_info(status_filter="errored"):
         logger.warning(f"Detected errored torrent with hash {torrent.hash}. Deleting.")
@@ -123,46 +122,45 @@ def scan_torrents():
     db.session.flush()
 
     if finished or unstuck or removed:
-        remaining = Book.query.filter_by(completed=False).count()
+        remaining = Book.query.filter_by(status=Status.DOWNLOADING).count()
         logger.info(f"{remaining} downloads remaining." if remaining else "All downloads completed.")
 
 
-def _process_download(download: Download) -> bool:
-    content = fetch.fetch_torrent(download.link, download.auth)
+def _process_download(book: Book) -> bool:
+    content = fetch.fetch_torrent(book.link, book.auth)
     if content is None:
         return False
-    return downloads.start_download(file_content=content, title=download.title, uid=download.uid,
-                                    dirname=download.dirname, source=download.source)
+    return downloads.start_download(file_content=content, title=book.title, uid=book.uid, source=book.source)
 
 
 def scan_downloads():
-    """Fetch torrents for queued Downloads, in order. A failure backs off 60s and blocks the rest."""
-    now = math.floor(time.time())
+    """Fetch torrents for queued books, in queue order. A failure backs off 60s and blocks the rest."""
+    now = int(time.time())
     done = 0
-    for download in Download.query.order_by(Download.id).all():
-        if download.wait > now:
+    queue = Book.query.filter_by(status=Status.QUEUED).order_by(Book.queued_at, Book.id).all()
+    for book in queue:
+        if book.retry_at is not None and book.retry_at > now:
             break
         try:
             with db.session.begin_nested():  # undo partial DB changes if this download fails
-                ok = _process_download(download)
+                ok = _process_download(book)
         except Exception:
-            logger.exception(f"Error processing download {download.title} - {download.uid}")
+            logger.exception(f"Error processing download {book.title} - {book.uid}")
             ok = False
         if not ok:
-            download.wait = now + 60
+            book.retry_at = now + 60
             break
-        db.session.delete(download)
         done += 1
     db.session.flush()
     if done:
-        remaining = Download.query.count()
+        remaining = Book.query.filter_by(status=Status.QUEUED).count()
         logger.info(f"{remaining} download infos remaining." if remaining else "All download infos completed.")
 
 
 def clean_uncompleted():
     """CLEAN_UNCOMPLETED=true at startup: finish what is already done, drop every other pending download."""
     client = qbt.client()
-    for book in Book.query.filter_by(completed=False).all():
+    for book in Book.query.filter_by(status=Status.DOWNLOADING).all():
         try:
             torrents = client.torrents_info(hashes=book.torrent_hash)
             if torrents and torrents[0].state_enum.is_complete:
