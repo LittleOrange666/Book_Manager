@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nhentai NEW
 // @namespace    http://tampermonkey.net/
-// @version      2026-05-11
+// @version      2026-12-14
 // @description  try to take over the world!
 // @author       You
 // @match        https://nhentai.net/*
@@ -87,8 +87,10 @@
     }
     function load_gallery(){
         if (document.querySelector("#favorite")&&!document.querySelector(".btn-do-download")){
-            let btn = E("button","btn btn-secondary btn-do-download","DoDownload");
-            document.querySelector("#favorite").parentElement.appendChild(btn);
+            let btn_span = E("span","download-wrapper svelte-iec8wt","");
+            let btn = E("button","btn secondary svelte-g9c1iq","DoDownload");
+            document.querySelector("#favorite").parentElement.appendChild(btn_span);
+            btn_span.appendChild(btn);
             btn.addEventListener("click",function(e){
                 e.preventDefault();
                 download();
@@ -146,6 +148,8 @@
         for(let gallery of galleries){
             id_mp[""+gallery.id] = gallery["media_id"];
         }
+        console.log("flag3");
+        console.log(document.querySelectorAll('.gallery'))
         for(let o of document.querySelectorAll('.gallery')){
             let a0 = o.querySelector("a");
             let img = o.querySelector("img");
@@ -213,6 +217,16 @@
         }
         if (request.method !== "GET") return await originalFetch(request);
         let path = request.url;
+        if (path.includes('/search')){
+            let url = get_url(path);
+            let q = url.searchParams.get("query");
+            if (!q.includes("language:")){
+                url.searchParams.set("query",q+" language:chinese");
+                path = url.href;
+                request = new Request(path, request);
+                safe_flag = true;
+            }
+        }
         if (path.includes('galleries/tagged')){
             let url = get_url(path);
             url.pathname = "/api/v2/search";
@@ -227,11 +241,13 @@
         }
         const response = await originalFetch(request);
         if (path.includes('/search')||path.includes('galleries/tagged')) {
+            console.log("flag1");
             const data = await response.json();
             let page = Number(get_url(path).searchParams.get("page")||"1");
             let num_pages = data.num_pages;
+            console.log("flag2");
             window.setTimeout(load_index.bind(null, data.result, page, num_pages), 300);
-            document.querySelector(".count").textContent = ""+data.total;
+            if(document.querySelector(".count")) document.querySelector(".count").textContent = ""+data.total;
             return new Response(JSON.stringify(data), {
                 status: response.status,
                 statusText: response.statusText,
@@ -256,6 +272,8 @@
             let search = new URLSearchParams(location.search);
             if(!search.get("page")&&!safe_flag&&!document.querySelector(".error-page")) to_page(1);
         }
+    },1000);
+    window.setTimeout(function(){
         load_gallery();
-    },300);
+    },100);
 })();
