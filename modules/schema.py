@@ -8,6 +8,17 @@ from .extensions import db
 BASELINE = "0001_baseline"
 
 
+def is_current() -> bool:
+    """True when the database is at the newest migration (the worker waits for the web service to migrate)."""
+    from alembic.migration import MigrationContext
+    from alembic.script import ScriptDirectory
+    from flask import current_app
+
+    head = ScriptDirectory(current_app.extensions["migrate"].directory).get_current_head()
+    with db.engine.connect() as conn:
+        return MigrationContext.configure(conn).get_current_revision() == head
+
+
 def upgrade_database():
     """Run pending migrations. Call inside an app context.
 

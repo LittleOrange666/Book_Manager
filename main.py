@@ -1,10 +1,11 @@
+"""Web service: migrates the database, then serves HTTP with gunicorn.
+Background jobs run in a separate process (worker.py)."""
 import os
-import threading
 
 from gunicorn.app.base import BaseApplication
 from loguru import logger
 
-from modules import create_app, jobs, library, models, qbt, schema
+from modules import create_app, models, schema
 
 
 class StandaloneApplication(BaseApplication):
@@ -26,21 +27,14 @@ class StandaloneApplication(BaseApplication):
 def main():
     app = create_app()
     with app.app_context():
-        if not qbt.check_login():
-            logger.error("Failed to log in to qBittorrent.")
-            return
         schema.upgrade_database()
         if not app.config["ADMIN_KEY"]:
             logger.warning("ADMIN_KEY is not set: write APIs are restricted to logged-in admin users.")
-        if app.config["CLEAN_UNCOMPLETED"]:
-            jobs.run_cycle(jobs.clean_uncompleted)
-        jobs.run_cycle(library.prune_missing_books)
-    threading.Thread(target=jobs.run_forever, args=(app,), daemon=True).start()
     options = {
         'bind': f"[::]:{os.environ.get('SERVER_PORT', '5000')}",
         'workers': 4,
         'timeout': 120,
-        # The master already used the DB (startup + background thread) before forking.
+        # The master already used the DB (migrations) before forking.
         'post_fork': lambda server, worker: models.dispose_pool(app),
     }
     StandaloneApplication(app, options).run()

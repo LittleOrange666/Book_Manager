@@ -28,7 +28,13 @@ def main():
     os.system("docker compose down")
     os.system("docker compose -f docker-compose-test.yml up -d")
     time.sleep(10)
-    subprocess.run(["python3", "main.py"], env={**os.environ, **envs})
+    env = {**os.environ, **envs}
+    worker = subprocess.Popen(["python3", "worker.py"], env=env)
+    try:
+        subprocess.run(["python3", "main.py"], env=env)
+    finally:
+        worker.terminate()
+        worker.wait()
 
 
 if __name__ == "__main__":

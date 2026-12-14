@@ -25,7 +25,7 @@ services:
       retries: 5
       start_period: 10s
   book_manager:
-    image: littleorange666/book_manager:1.6.4
+    image: &book_manager_image littleorange666/book_manager:1.7.0
     depends_on:
       qbittorrent:
         condition: service_healthy
@@ -33,26 +33,26 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    environment:
-      - TZ=Asia/Taipei
-      - SERVER_PORT=5000
-      - WEBUI_HOST=qbittorrent
-      - WEBUI_PORT=8082
-      - WEBUI_USER=admin
-      - WEBUI_PASS=${WEBUI_PASSWORD}
-      - ADMIN_KEY=${ADMIN_KEY}
-      - MYSQL_DB=bookmanager
-      - MYSQL_USER=bookmanageruser
-      - MYSQL_PASSWORD=${DB_PASSWORD}
-      - MYSQL_HOST=mariadb:3306
-      - FLASK_SECRET_KEY=${FLASK_SECRET_KEY}
-      - SEED_PATH=/app/seeds
-      - BOOK_PATH=/app/books
-      - REDIS_HOST=redis
-      - DOWNLOAD_AUTH=${DOWNLOAD_AUTH}
+    environment: &book_manager_env
+      TZ: Asia/Taipei
+      SERVER_PORT: "5000"
+      WEBUI_HOST: qbittorrent
+      WEBUI_PORT: "8082"
+      WEBUI_USER: admin
+      WEBUI_PASS: ${WEBUI_PASSWORD}
+      ADMIN_KEY: ${ADMIN_KEY}
+      MYSQL_DB: bookmanager
+      MYSQL_USER: bookmanageruser
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+      MYSQL_HOST: mariadb:3306
+      FLASK_SECRET_KEY: ${FLASK_SECRET_KEY}
+      SEED_PATH: /app/seeds
+      BOOK_PATH: /app/books
+      REDIS_HOST: redis
+      DOWNLOAD_AUTH: ${DOWNLOAD_AUTH}
     ports:
       - "6756:5000"
-    volumes:
+    volumes: &book_manager_volumes
       - ./data:/app/data
       - ${BOOK_PATH}:/app/books
       - ${SEED_PATH}:/app/seeds
@@ -65,6 +65,29 @@ services:
       start_period: 10s
       timeout: 3s
       retries: 5
+  book_worker:
+    # Background jobs (qBittorrent scans, download queue). Same image; exactly one instance.
+    image: *book_manager_image
+    command: ["python3", "worker.py"]
+    depends_on:
+      qbittorrent:
+        condition: service_healthy
+      book_manager:
+        condition: service_healthy  # the web service runs the database migrations
+    environment:
+      <<: *book_manager_env
+      CLEAN_UNCOMPLETED: ${CLEAN_UNCOMPLETED:-false}
+    volumes: *book_manager_volumes
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    healthcheck:
+      # run_forever touches the heartbeat after every 10s cycle.
+      test: ["CMD", "python3", "-c", "import os, sys, time; sys.exit(0 if time.time() - os.path.getmtime('/tmp/worker_heartbeat') < 120 else 1)"]
+      interval: 30s
+      start_period: 60s
+      timeout: 5s
+      retries: 3
   mariadb:
     image: mariadb:11.8
     restart: unless-stopped

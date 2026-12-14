@@ -45,7 +45,7 @@ def _two_step(link: str, auth: str | None) -> bytes | None:
 
 
 def fetch_torrent(link: str, auth: str) -> bytes | None:
-    """Torrent file for a queued Download (the userscript's /api/book/prepare link)."""
+    """Torrent file for a queued book (the link given to /api/book/prepare by the userscript)."""
     return _two_step(link, auth)
 
 

@@ -2,6 +2,7 @@
 flush; `run_cycle` commits (or rolls back) once per job."""
 import time
 from collections import defaultdict
+from pathlib import Path
 
 from loguru import logger
 from qbittorrentapi import TorrentState
@@ -195,10 +196,13 @@ def run_cycle(job) -> bool:
         db.session.remove()
 
 
-def run_forever(app, interval=INTERVAL):
+def run_forever(app, interval=INTERVAL, heartbeat: Path | None = None):
+    """The worker loop. `heartbeat` is touched after every cycle (the container healthcheck reads its mtime)."""
     with app.app_context():
         run_cycle(delete_untracked_torrents)
         while True:
             run_cycle(scan_torrents)
             run_cycle(scan_downloads)
+            if heartbeat is not None:
+                heartbeat.touch()
             time.sleep(interval)

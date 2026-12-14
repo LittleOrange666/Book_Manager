@@ -41,6 +41,12 @@ def test_migrations_build_the_model_schema(bare_app):
     assert schema_diff() == []
 
 
+def test_is_current(bare_app):
+    assert schema.is_current() is False
+    schema.upgrade_database()
+    assert schema.is_current() is True
+
+
 def test_upgrade_is_idempotent(bare_app):
     schema.upgrade_database()
     schema.upgrade_database()
