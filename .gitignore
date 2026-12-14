@@ -3,3 +3,5 @@
 data/*
 books/*
 *.pyc
+.venv/
+.pytest_cache/
