@@ -18,13 +18,13 @@ There is no test suite, linter, or build step for the Python code.
 
 ## Architecture
 
-**Startup (`main.py`)**: logs into qBittorrent (`downloader.init()`; aborts if login fails), runs `db.create_all()` (no migrations — schema changes to models must be handled manually on existing DBs), prunes DB rows whose book dir is missing, optionally cleans incomplete downloads when `CLEAN_UNCOMPLETED=true`, starts `downloader.background_worker` in a daemon thread, then serves via an embedded gunicorn (`StandaloneApplication`, 4 workers).
+**Startup (`main.py`)**: logs into qBittorrent (`downloader.init()`; aborts if login fails), runs `db.create_all()` then `datas.ensure_schema()` (no migration tool — `create_all` never alters existing tables, so column changes need a hand-written patch in `ensure_schema`), prunes DB rows whose book dir is missing, optionally cleans incomplete downloads when `CLEAN_UNCOMPLETED=true`, starts `downloader.background_worker` in a daemon thread, then serves via an embedded gunicorn (`StandaloneApplication`, 4 workers).
 
 **Modules (`modules/`)** — each registers onto the shared `server.app` at import time; the `init()` functions are mostly no-ops kept for import ordering.
 - `server.py` — Flask app, CORS on `/api/*`, `ProxyFix`, Redis-backed `flask_session`. Static files are served from the URL root (`static_url_path=''`), so `static/main.js` is `/main.js`.
 - `constants.py` — paths from env (`BOOK_PATH`, `DATA_PATH`, `SEED_PATH`) resolved relative to the repo root; `inner_book_path=/downloads` is the path *inside the qBittorrent container*, used as the torrent save path.
 - `datas.py` — SQLAlchemy models `Book`, `User`, `Download`. DB is MySQL/MariaDB if `MYSQL_*` env set, else Postgres if `POSTGRES_*` set, else SQLite in `data/data.sqlite`. `SessionContext()` gives a standalone session for use outside requests (the background worker).
-- `api.py` — flask-restx `Api` at prefix `/api`, Swagger docs at `/api-docs`. Write endpoints use `check_admin()`: allowed if the logged-in user is admin, or if the request's `admin_key` matches `ADMIN_KEY` (and anyone is allowed if `ADMIN_KEY` is empty). Read endpoints use `login_required_api`.
+- `api.py` — flask-restx `Api` at prefix `/api`, Swagger docs at `/api-docs`. Write endpoints use `check_admin()`: allowed if the logged-in user is admin, or if the request's `admin_key` matches `ADMIN_KEY` (key access is disabled when `ADMIN_KEY` is empty). There is no UI to grant `is_admin`; it is set directly in the DB. Read endpoints use `login_required_api`.
 - `route.py` — HTML pages and `/image/<dirname>/<filename>`, `/icon/<dirname>`. `/signup` is refused when `X-Forwarded-For` is present (signup only works on direct, non-proxied access).
 - `login.py` — flask-login wrapper; user id is the username.
 - `downloader.py` — all qBittorrent and filesystem logic (see below).
@@ -43,5 +43,6 @@ Only `completed=True` books appear in `/api/index` and `/api/book`. Index order 
 
 - Image page order: `/api/book` sorts files numerically by stem and falls back to directory order if any stem is non-numeric.
 - `@login_required` must go *below* `@app.route` (closer to the function); placed above, Flask registers the undecorated function and the route is left unprotected.
-- User passwords are stored and compared as plain strings in `datas.User.password`.
+- Passwords are werkzeug hashes (`scrypt:`/`pbkdf2:` prefix). Legacy plain-text rows are still accepted and rehashed on the next successful login.
+- Serve book files only through `send_from_directory(constants.book_path, ...)`; never join URL parts onto `book_path` directly (path traversal). In the frontend, build DOM from API data with `.attr()`/`textContent`, not string-concatenated HTML (file names come from torrents).
 - The Dockerfile copies only `main.py`, `modules/`, `templates/`, `static/` — new top-level files needed at runtime must be added there.

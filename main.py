@@ -34,6 +34,9 @@ def main():
         return
     with app.app_context():
         datas.db.create_all()
+        datas.ensure_schema()
+        if not constants.admin_key:
+            logger.warning("ADMIN_KEY is not set: write APIs are restricted to logged-in admin users.")
         login.init()
         api.init()
         route.init()

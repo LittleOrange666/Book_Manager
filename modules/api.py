@@ -1,3 +1,4 @@
+import hmac
 import shutil
 import uuid
 from functools import wraps
@@ -135,10 +136,11 @@ book_pull_output = api.model('BookPullResponse', {
 def check_admin(args):
     if current_user.is_authenticated and current_user.is_admin:
         return True
-    input_admin_key = args.get('admin_key', "")
-    if constants.admin_key and input_admin_key != constants.admin_key:
+    # Without ADMIN_KEY configured, key-based access is disabled (not open to everyone).
+    if not constants.admin_key:
         return False
-    return True
+    input_admin_key = args.get('admin_key') or ""
+    return hmac.compare_digest(input_admin_key.encode(), constants.admin_key.encode())
 
 
 @api.route("/book/prepare")

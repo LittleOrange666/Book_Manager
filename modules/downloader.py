@@ -129,7 +129,8 @@ def download_file(link: str, method: Literal["two_step","direct"]) -> bytes | No
         try:
             dat = res.json()
             url1 = dat["url"]
-            res2 = requests.get(url1,headers=headers, timeout=30)
+            # url1 is a third-party (CDN) URL: do not forward DOWNLOAD_AUTH to it.
+            res2 = requests.get(url1, timeout=30)
             if res2.status_code != 200:
                 logger.info(f"Failed to download file info from {url1}: HTTP {res2.status_code}")
                 return None

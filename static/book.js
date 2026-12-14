@@ -201,12 +201,15 @@ fetch("/api/book?uid=" + book_uid)
             let dirname = data["dirname"];
             let area = $("#main_area");
             for (let file of files) {
-                let img = $("<img class='img lazy' id='" + file.replaceAll(".", "_") + "' data-src='/image/" + dirname + "/" + file + "'>");
+                // Build via attributes, never string-concatenated HTML: file names come from torrent contents.
+                let img = $("<img class='img lazy'>")
+                    .attr("id", file.replaceAll(".", "_"))
+                    .attr("data-src", "/image/" + encodeURIComponent(dirname) + "/" + encodeURIComponent(file));
                 area.append(img);
             }
-            if (source) {
-                let e = $('<p class="source"><a href="' + source + '" class="source" target="_blank">Source</a></p><p class="source"></p>');
-                area.append(e);
+            if (source && /^https?:\/\//i.test(source)) {
+                let link = $('<a class="source" target="_blank" rel="noopener noreferrer">Source</a>').attr("href", source);
+                area.append($('<p class="source"></p>').append(link), $('<p class="source"></p>'));
             }
             main(data);
         } else {

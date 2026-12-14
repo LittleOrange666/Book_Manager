@@ -1,6 +1,7 @@
 import os
 from contextlib import contextmanager
 
+import sqlalchemy as sa
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.orm import sessionmaker
 
@@ -53,7 +54,7 @@ class User(db.Model):
     __tablename__ = 'users'
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     username = db.Column(db.String(100), unique=True, nullable=False)
-    password = db.Column(db.String(100), nullable=False)
+    password = db.Column(db.String(255), nullable=False)
     is_admin = db.Column(db.Boolean, default=False)
     info = db.Column(db.JSON, nullable=True)
 
@@ -68,6 +69,26 @@ class Download(db.Model):
     auth = db.Column(db.String(200), nullable=False)
     link = db.Column(db.String(200), nullable=False)
     wait = db.Column(db.Integer, nullable=False)
+
+
+def ensure_schema():
+    """Patch columns on databases created before a model change (create_all never alters tables)."""
+    inspector = sa.inspect(db.engine)
+    if "users" not in inspector.get_table_names():
+        return
+    pw = next(c for c in inspector.get_columns("users") if c["name"] == "password")
+    length = getattr(pw["type"], "length", None)
+    if length is None or length >= 255:
+        return
+    dialect = db.engine.dialect.name
+    if dialect == "mysql":
+        stmt = "ALTER TABLE users MODIFY password VARCHAR(255) NOT NULL"
+    elif dialect == "postgresql":
+        stmt = "ALTER TABLE users ALTER COLUMN password TYPE VARCHAR(255)"
+    else:
+        return  # SQLite does not enforce VARCHAR length
+    with db.engine.begin() as conn:
+        conn.execute(sa.text(stmt))
 
 
 @contextmanager
