@@ -50,6 +50,7 @@ services:
       BOOK_PATH: /app/books
       REDIS_HOST: redis
       DOWNLOAD_AUTH: ${DOWNLOAD_AUTH}
+      ALLOW_SIGNUP: ${ALLOW_SIGNUP:-false}
     ports:
       - "6756:5000"
     volumes: &book_manager_volumes

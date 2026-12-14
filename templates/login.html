@@ -17,7 +17,7 @@
         </div>
         <div class="mb-3 col-5 offset-2">
             <button type="submit" class="btn btn-primary" id="do_login_btn">登入</button>
-            <a href="/signup" class="btn btn-secondary">註冊</a>
+            {% if allow_signup %}<a href="/signup" class="btn btn-secondary">註冊</a>{% endif %}
         </div>
     </form>
 </div>

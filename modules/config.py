@@ -44,6 +44,8 @@ def from_env(env=None) -> dict:
         "ADMIN_KEY": env.get("ADMIN_KEY", ""),
         "DOWNLOAD_AUTH": env.get("DOWNLOAD_AUTH") or None,
         "CLEAN_UNCOMPLETED": env.get("CLEAN_UNCOMPLETED", "false").lower() == "true",
+        # Self-service account creation (/signup); off unless explicitly enabled.
+        "ALLOW_SIGNUP": env.get("ALLOW_SIGNUP", "false").lower() == "true",
         # "redis" (default, needs REDIS_HOST) or "cookie" (Flask's signed-cookie sessions).
         "SESSION_BACKEND": env.get("SESSION_BACKEND", "redis"),
         "REDIS_HOST": env.get("REDIS_HOST", "localhost"),

@@ -1,4 +1,4 @@
-from flask import Blueprint, abort, current_app, redirect, render_template, request, send_from_directory
+from flask import Blueprint, abort, current_app, redirect, render_template, send_from_directory
 from flask_login import login_required
 
 bp = Blueprint("pages", __name__)
@@ -43,11 +43,11 @@ def book_page(uid):
 
 @bp.route('/login')
 def login_page():
-    return render_template('login.html')
+    return render_template('login.html', allow_signup=current_app.config["ALLOW_SIGNUP"])
 
 
 @bp.route('/signup')
 def signup_page():
-    if request.headers.get('X-Forwarded-For') is not None:
-        abort(403, "Signup is disabled behind proxy")
+    if not current_app.config["ALLOW_SIGNUP"]:
+        abort(403, "Signup is disabled")
     return render_template('signup.html')

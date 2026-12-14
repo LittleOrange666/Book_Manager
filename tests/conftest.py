@@ -187,6 +187,7 @@ def config(tmp_path, book_path):
         "ADMIN_KEY": ADMIN_KEY,
         "DOWNLOAD_AUTH": None,
         "CLEAN_UNCOMPLETED": False,
+        "ALLOW_SIGNUP": True,
         "SESSION_BACKEND": "cookie",
         "REDIS_HOST": "redis.invalid",
         "SQLALCHEMY_DATABASE_URI": "sqlite:///" + str(tmp_path / "data" / "test.sqlite"),

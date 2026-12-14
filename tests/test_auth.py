@@ -23,11 +23,20 @@ def test_signup_duplicate_username_fails(client):
     assert res.status_code == 401
 
 
-def test_signup_refused_behind_proxy(client):
+def test_signup_disabled(app, client):
+    app.config["ALLOW_SIGNUP"] = False
+    res = client.post("/api/signup", data={"username": "alice", "password": "pw"})
+    assert res.status_code == 403
+    assert User.query.filter_by(username="alice").first() is None
+    assert client.get("/signup").status_code == 403
+    assert b'href="/signup"' not in client.get("/login").data
+
+
+def test_signup_enabled_works_behind_proxy(client):
     res = client.post("/api/signup", data={"username": "alice", "password": "pw"},
                       headers={"X-Forwarded-For": "1.2.3.4"})
-    assert res.status_code == 403
-    assert client.get("/signup", headers={"X-Forwarded-For": "1.2.3.4"}).status_code == 403
+    assert res.status_code == 200
+    assert b'href="/signup"' in client.get("/login").data
 
 
 def test_login_wrong_password(client):

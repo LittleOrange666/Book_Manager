@@ -1,4 +1,4 @@
-from flask import Blueprint, request
+from flask import Blueprint, current_app
 from flask_login import login_user, logout_user
 from flask_restx import Api, Resource, fields, reqparse
 from werkzeug.datastructures import FileStorage
@@ -242,8 +242,8 @@ class Signup(Resource):
     @api.expect(credentials_input)
     @api.marshal_with(message_output)
     def post(self):
-        if request.headers.get("X-Forwarded-For") is not None:
-            return {"message": "Signup is disabled behind proxy"}, 403
+        if not current_app.config["ALLOW_SIGNUP"]:
+            return {"message": "Signup is disabled"}, 403
         args = credentials_input.parse_args()
         user = auth.create_user(args["username"], args["password"])
         if not user:
