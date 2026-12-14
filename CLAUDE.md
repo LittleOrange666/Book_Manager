@@ -42,6 +42,6 @@ Only `completed=True` books appear in `/api/index` and `/api/book`. Index order 
 ## Gotchas
 
 - Image page order: `/api/book` sorts files numerically by stem and falls back to directory order if any stem is non-numeric.
-- In `route.py`, `@login_required` is placed above `@app.route`, so it does not actually protect `/icon` and `/image` (Flask registers the undecorated function). Keep decorator order in mind when adding routes.
+- `@login_required` must go *below* `@app.route` (closer to the function); placed above, Flask registers the undecorated function and the route is left unprotected.
 - User passwords are stored and compared as plain strings in `datas.User.password`.
 - The Dockerfile copies only `main.py`, `modules/`, `templates/`, `static/` — new top-level files needed at runtime must be added there.

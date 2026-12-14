@@ -7,8 +7,8 @@ from . import server, constants
 app = server.app
 
 
-@login_required
 @app.route('/icon/<dirname>')
+@login_required
 def icon(dirname):
     from flask import send_file
     path = constants.book_path / dirname / 'icon.ico'
@@ -18,8 +18,8 @@ def icon(dirname):
         return "", 404
 
 
-@login_required
 @app.route('/image/<dirname>/<filename>')
+@login_required
 def image(dirname, filename):
     from flask import send_file
     path = constants.book_path / dirname / filename
