@@ -40,6 +40,13 @@ def test_path_traversal_blocked(user_client, library, url):
     assert b"SECRET" not in res.data
 
 
+def test_api_docs(client):
+    res = client.get("/api-docs")
+    assert res.status_code == 301 and res.headers["Location"] == "/api/docs"
+    assert client.get("/api/docs").status_code == 200
+    assert client.get("/api/swagger.json").status_code == 200
+
+
 def test_public_pages(client):
     assert client.get("/").status_code == 200
     assert client.get("/login").status_code == 200

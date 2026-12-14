@@ -1,213 +1,140 @@
-import hmac
-import shutil
-import uuid
-from functools import wraps
-
-from flask import request
-from flask_login import login_user, login_required, logout_user, current_user
-from flask_restx import Api, Resource, reqparse, fields, abort
+from flask import Blueprint, request
+from flask_login import login_user, logout_user
+from flask_restx import Api, Resource, fields, reqparse
 from werkzeug.datastructures import FileStorage
 
-from . import server, downloader, constants, datas, login
+from . import auth, downloads, library
+from .auth import is_admin_request, login_required_api
+from .extensions import db
+from .models import Book, Download
 
-app = server.app
-
-api = Api(app, title="Book Manager API", description="API for Book Manager", doc="/api-docs", prefix="/api")
-
-
-def login_required_api(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        if not current_user.is_authenticated:
-            abort(401, "Unauthorized")
-        return f(*args, **kwargs)
-
-    return decorated
+bp = Blueprint("api", __name__, url_prefix="/api")
+api = Api(bp, title="Book Manager API", description="API for Book Manager", doc="/docs")
 
 
-book_post_input = reqparse.RequestParser()
-book_post_input.add_argument('title', type=str, required=False, help='Title of the book', location='form')
-book_post_input.add_argument('uid', type=str, required=True, help='Unique identifier of the book', location='form')
-book_post_input.add_argument('source', type=str, required=False, help='Source of the book', location='form')
-book_post_input.add_argument('file', type=FileStorage, location='files', required=True, help='File content of the book')
-book_post_input.add_argument('admin_key', type=str, required=False, help='Admin key for authentication',
-                             location='form')
+def form_parser(*fields_spec, admin=False):
+    """RequestParser over form fields; each spec is (name, required, help) or (name, required, help, type, location)."""
+    parser = reqparse.RequestParser()
+    for name, required, help_text, *rest in fields_spec:
+        arg_type, location = rest if rest else (str, "form")
+        parser.add_argument(name, type=arg_type, required=required, help=help_text, location=location)
+    if admin:
+        parser.add_argument("admin_key", type=str, required=False, help="Admin key for authentication",
+                            location="form")
+    return parser
 
-book_post_output = api.model('BookCreationResponse', {
-    'message': fields.String(description="Response message")
-})
 
+message_output = api.model("Message", {"message": fields.String(description="Response message")})
 
-book_prepare_input = reqparse.RequestParser()
-book_prepare_input.add_argument('link', type=str, required=True, help='Api link to download', location='form')
-book_prepare_input.add_argument('auth', type=str, required=True, help='Auth info to download', location='form')
-book_prepare_input.add_argument('title', type=str, required=False, help='Title of the book', location='form')
-book_prepare_input.add_argument('uid', type=str, required=True, help='Unique identifier of the book', location='form')
-book_prepare_input.add_argument('source', type=str, required=False, help='Source of the book', location='form')
-book_prepare_input.add_argument('admin_key', type=str, required=False, help='Admin key for authentication',
-                             location='form')
-
-book_prepare_output = api.model('BookPrepareResponse', {
-    'message': fields.String(description="Response message")
-})
-
-book_put_input = reqparse.RequestParser()
-book_put_input.add_argument('title', type=str, required=True, help='Title of the book', location='form')
-book_put_input.add_argument('uid', type=str, required=True, help='Unique identifier of the book', location='form')
-book_put_input.add_argument('source', type=str, required=False, help='Source of the book', location='form')
-book_put_input.add_argument('dirname', type=str, required=True, help='dirname of the book', location='form')
-book_put_input.add_argument('admin_key', type=str, required=False, help='Admin key for authentication', location='form')
-
-book_put_output = api.model('BookMigrateResponse', {
-    'message': fields.String(description="Response message")
-})
-
-book_get_input = reqparse.RequestParser()
-book_get_input.add_argument('uid', type=str, required=True, help='Unique identifier of the book', location='args')
-
-book_get_output = api.model('BookStatus', {
-    'title': fields.String(description="Book title"),
-    'source': fields.String(description="Book source"),
-    'dirname': fields.String(description="Book dirname"),
-    'files': fields.List(fields.String, description="List of image files")
-})
-
-book_delete_input = reqparse.RequestParser()
-book_delete_input.add_argument('uid', type=str, required=True, help='Unique identifier of the book', location='form')
-book_delete_input.add_argument('admin_key', type=str, required=False, help='Admin key for authentication',
-                               location='form')
-
-book_delete_output = api.model('BookRemoveResponse', {
-    'message': fields.String(description="Response message")
-})
-
+book_post_input = form_parser(
+    ("title", False, "Title of the book"),
+    ("uid", True, "Unique identifier of the book"),
+    ("source", False, "Source of the book"),
+    ("file", True, "File content of the book", FileStorage, "files"),
+    admin=True)
+book_prepare_input = form_parser(
+    ("link", True, "Api link to download"),
+    ("auth", True, "Auth info to download"),
+    ("title", False, "Title of the book"),
+    ("uid", True, "Unique identifier of the book"),
+    ("source", False, "Source of the book"),
+    admin=True)
+book_put_input = form_parser(
+    ("title", True, "Title of the book"),
+    ("uid", True, "Unique identifier of the book"),
+    ("source", False, "Source of the book"),
+    ("dirname", True, "dirname of the book"),
+    admin=True)
+book_uid_input = form_parser(("uid", True, "Unique identifier of the book"), admin=True)
+book_get_input = form_parser(("uid", True, "Unique identifier of the book", str, "args"))
 index_get_input = reqparse.RequestParser()
-index_get_input.add_argument('begin', type=int, required=False, default=1, help='Begin book order', location='args')
-index_get_input.add_argument('count', type=int, required=False, default=10, help='Number of items', location='args')
+index_get_input.add_argument("begin", type=int, default=1, help="Begin book order", location="args")
+index_get_input.add_argument("count", type=int, default=10, help="Number of items", location="args")
+credentials_input = form_parser(("username", True, "Username"), ("password", True, "Password"))
 
-index_get_output = api.model('BookIndex', {
-    'books': fields.List(fields.Nested(api.model('BookItem', {
-        'title': fields.String(description="Book title"),
-        'uid': fields.String(description="Unique identifier of the book"),
-        'dirname': fields.String(description="Directory name of the book"),
-        'source': fields.String(description="Source of the book")
+book_get_output = api.model("BookStatus", {
+    "title": fields.String(description="Book title"),
+    "source": fields.String(description="Book source"),
+    "dirname": fields.String(description="Book dirname"),
+    "files": fields.List(fields.String, description="List of image files"),
+})
+index_get_output = api.model("BookIndex", {
+    "books": fields.List(fields.Nested(api.model("BookItem", {
+        "title": fields.String(description="Book title"),
+        "uid": fields.String(description="Unique identifier of the book"),
+        "dirname": fields.String(description="Directory name of the book"),
+        "source": fields.String(description="Source of the book"),
     })), description="List of books"),
     "length": fields.Integer(description="Number of books returned"),
     "total": fields.Integer(description="Total number of books"),
     "downloads": fields.Integer(description="Number of remaining downloads"),
-    "download_infos": fields.Integer(description="Number of remaining download infos")
+    "download_infos": fields.Integer(description="Number of remaining download infos"),
+})
+download_status_output = api.model("DownloadStatus", {
+    "downloads": fields.Integer(description="Number of remaining downloads"),
+    "download_infos": fields.Integer(description="Number of remaining download infos"),
 })
 
-download_status_output = api.model('DownloadStatus', {
-    'downloads': fields.Integer(description="Number of remaining downloads"),
-    'download_infos': fields.Integer(description="Number of remaining download infos")
-})
-
-login_post_input = reqparse.RequestParser()
-login_post_input.add_argument('username', type=str, required=True, help='Username', location='form')
-login_post_input.add_argument('password', type=str, required=True, help='Password', location='form')
-
-login_post_output = api.model('LoginResponse', {
-    'message': fields.String(description="Response message")
-})
-
-logout_post_output = api.model('LogoutResponse', {
-    'message': fields.String(description="Response message")
-})
-
-signup_post_input = reqparse.RequestParser()
-signup_post_input.add_argument('username', type=str, required=True, help='Username', location='form')
-signup_post_input.add_argument('password', type=str, required=True, help='Password', location='form')
-
-signup_post_output = api.model('SignupResponse', {
-    'message': fields.String(description="Response message")
-})
-
-book_pull_input = reqparse.RequestParser()
-book_pull_input.add_argument('uid', type=str, required=True, help='Unique identifier of the book', location='form')
-book_pull_input.add_argument('admin_key', type=str, required=False, help='Admin key for authentication',
-                               location='form')
-
-book_pull_output = api.model('BookPullResponse', {
-    'message': fields.String(description="Response message")
-})
+ADMIN_REQUIRED = ({"message": "admin required"}, 403)
 
 
-def check_admin(args):
-    if current_user.is_authenticated and current_user.is_admin:
-        return True
-    # Without ADMIN_KEY configured, key-based access is disabled (not open to everyone).
-    if not constants.admin_key:
-        return False
-    input_admin_key = args.get('admin_key') or ""
-    return hmac.compare_digest(input_admin_key.encode(), constants.admin_key.encode())
+def download_counts() -> dict:
+    return {
+        "downloads": Book.query.filter_by(completed=False).count(),
+        "download_infos": Download.query.count(),
+    }
 
 
 @api.route("/book/prepare")
 class BookPrepare(Resource):
-    @api.doc("create_book")
+    @api.doc("prepare_book")
     @api.expect(book_prepare_input)
-    @api.marshal_with(book_prepare_output)
+    @api.marshal_with(message_output)
     def post(self):
         args = book_prepare_input.parse_args()
-        if not check_admin(args):
-            return {"message": "admin required"}, 403
-        dirname = args['uid'] + "_" + uuid.uuid4().hex
-        downloader.prepare_download(
-            title=args.get('title', ""),
-            uid=args['uid'],
-            dirname=dirname,
-            source=args.get('source', ""),
-            auth=args["auth"],
-            link=args["link"]
-        )
+        if not is_admin_request(args["admin_key"]):
+            return ADMIN_REQUIRED
+        downloads.prepare_download(title=args["title"], uid=args["uid"], dirname=downloads.new_dirname(args["uid"]),
+                                   source=args["source"], auth=args["auth"], link=args["link"])
+        db.session.commit()
         return {"message": "Book download prepared"}, 200
 
 
 @api.route("/book")
-class BookIndex(Resource):
+class BookResource(Resource):
     @api.doc("create_book")
     @api.expect(book_post_input)
-    @api.marshal_with(book_post_output)
+    @api.marshal_with(message_output)
     def post(self):
         args = book_post_input.parse_args()
-        if not check_admin(args):
-            return {"message": "admin required"}, 403
-        dirname = args['uid'] + "_" + uuid.uuid4().hex
+        if not is_admin_request(args["admin_key"]):
+            return ADMIN_REQUIRED
         try:
-            ok = downloader.start_download(
-                file_content=args['file'].read(),
-                title=args.get('title', ""),
-                uid=args['uid'],
-                dirname=dirname,
-                source=args.get('source', "")
-            )
+            ok = downloads.start_download(file_content=args["file"].read(), title=args["title"], uid=args["uid"],
+                                          dirname=downloads.new_dirname(args["uid"]), source=args["source"])
         except ValueError as e:
             return {"message": f"Invalid torrent file: {e}"}, 400
         if not ok:
             return {"message": "qBittorrent refused the torrent"}, 502
+        db.session.commit()
         return {"message": "Book download started"}, 200
 
     @api.doc("migrate_book")
     @api.expect(book_put_input)
-    @api.marshal_with(book_put_output)
+    @api.marshal_with(message_output)
     def put(self):
         args = book_put_input.parse_args()
-        if not check_admin(args):
-            return {"message": "admin required"}, 403
-        title = args['title']
-        uid = args['uid']
-        source = args.get('source', "")
-        dirname = args['dirname']
-        path = constants.book_path / dirname
-        if not path.exists() or not path.is_dir():
+        if not is_admin_request(args["admin_key"]):
+            return ADMIN_REQUIRED
+        dirname = args["dirname"]
+        path = library.root() / dirname
+        if "/" in dirname or "\\" in dirname or dirname in ("", ".", "..") or not path.is_dir():
             return {"message": "Directory not found"}, 404
-        old = datas.db.session.query(datas.Book).filter_by(uid=uid).first()
-        if old:
+        if Book.query.filter_by(uid=args["uid"]).first():
             return {"message": "Book with this UID already exists"}, 409
-        dat = datas.Book(uid=uid, title=title, dirname=dirname, completed=True, source=source, torrent_hash="UNKNOWN")
-        datas.db.session.add(dat)
-        datas.db.session.commit()
+        db.session.add(Book(uid=args["uid"], title=args["title"], dirname=dirname, completed=True,
+                            source=args["source"], torrent_hash="UNKNOWN"))
+        db.session.commit()
         return {"message": "Book migrated successfully"}, 200
 
     @api.doc("get_book_status")
@@ -216,66 +143,51 @@ class BookIndex(Resource):
     @login_required_api
     def get(self):
         args = book_get_input.parse_args()
-        uid = args['uid']
-        book = datas.db.session.query(datas.Book).filter_by(uid=uid, completed=True).first()
+        book = Book.query.filter_by(uid=args["uid"], completed=True).first()
         if not book:
             return {"message": "Book not found"}, 404
-        path = constants.book_path / book.dirname
-        fns = [f for f in path.iterdir() if f.suffix[1:].lower() in constants.exts]
-        try:
-            fns.sort(key=lambda x: int(x.stem))
-        except ValueError:
-            res_fns = [f.name for f in path.iterdir() if f.suffix[1:].lower() in constants.exts]
-        else:
-            res_fns = [f.name for f in fns]
         return {
             "title": book.title,
             "source": book.source,
             "dirname": book.dirname,
-            "files": res_fns
+            "files": library.images(library.book_dir(book)),
         }, 200
 
     @api.doc("remove_book")
-    @api.expect(book_delete_input)
-    @api.marshal_with(book_delete_output)
+    @api.expect(book_uid_input)
+    @api.marshal_with(message_output)
     def delete(self):
-        args = book_delete_input.parse_args()
-        if not check_admin(args):
-            return {"message": "admin required"}, 403
-        uid = args['uid']
-        book = datas.db.session.query(datas.Book).filter_by(uid=uid, completed=True).first()
+        args = book_uid_input.parse_args()
+        if not is_admin_request(args["admin_key"]):
+            return ADMIN_REQUIRED
+        book = Book.query.filter_by(uid=args["uid"], completed=True).first()
         if not book:
             return {"message": "Book not found"}, 404
-        path = constants.book_path / book.dirname
-        if path.exists() and path.is_dir():
-            shutil.rmtree(path)
-        datas.db.session.delete(book)
-        datas.db.session.commit()
+        library.remove_files(book)
+        db.session.delete(book)
+        db.session.commit()
         return {"message": "Book removed successfully"}, 200
+
 
 @api.route("/book/pull")
 class BookPull(Resource):
     @api.doc("pull_book")
-    @api.expect(book_pull_input)
+    @api.expect(book_uid_input)
+    @api.marshal_with(message_output)
     def post(self):
-        args = book_pull_input.parse_args()
-        if not check_admin(args):
-            return {"message": "admin required"}, 403
-        uid = args['uid']
-        book: datas.Book | None = datas.Book.query.filter_by(uid=uid, completed=True).first()
+        """Move a book to the top of the index by re-inserting it with a new id."""
+        args = book_uid_input.parse_args()
+        if not is_admin_request(args["admin_key"]):
+            return ADMIN_REQUIRED
+        book = Book.query.filter_by(uid=args["uid"], completed=True).first()
         if not book:
             return {"message": "Book not found"}, 404
-        if not book.completed:
-            return {"message": "Book is not completed yet"}, 400
-        book_title = book.title
-        book_dirname = book.dirname
-        book_source = book.source
-        book_torrent_hash = book.torrent_hash
-        datas.db.session.delete(book)
-        datas.db.session.flush()
-        new_book = datas.Book(uid=uid, title=book_title, dirname=book_dirname, completed=True, source=book_source, torrent_hash=book_torrent_hash)
-        datas.db.session.add(new_book)
-        datas.db.session.commit()
+        copy = Book(uid=book.uid, title=book.title, dirname=book.dirname, completed=True, source=book.source,
+                    torrent_hash=book.torrent_hash)
+        db.session.delete(book)
+        db.session.flush()
+        db.session.add(copy)
+        db.session.commit()
         return {"message": "Book pulled successfully"}, 200
 
 
@@ -287,29 +199,16 @@ class Index(Resource):
     @login_required_api
     def get(self):
         args = index_get_input.parse_args()
-        begin = args.get('begin', 1)
-        count = args.get('count', 10)
+        begin, count = args["begin"], args["count"]
         if begin < 1 or count < 1 or count > 100:
             return {"message": "Invalid parameters"}, 400
-        total = datas.db.session.query(datas.Book).filter_by(completed=True).count()
-        books = datas.db.session.query(datas.Book).filter_by(completed=True).order_by(datas.Book.id.desc()).offset(begin - 1).limit(
-            count).all()
-        downloads = datas.db.session.query(datas.Book).filter_by(completed=False).count()
-        download_infos = datas.db.session.query(datas.Download).count()
-        result = []
-        for book in books:
-            result.append({
-                "title": book.title,
-                "uid": book.uid,
-                "dirname": book.dirname,
-                "source": book.source
-            })
+        completed = Book.query.filter_by(completed=True)
+        books = completed.order_by(Book.id.desc()).offset(begin - 1).limit(count).all()
         return {
-            "books": result,
-            "length": len(result),
-            "total": total,
-            "downloads": downloads,
-            "download_infos": download_infos
+            "books": [{"title": b.title, "uid": b.uid, "dirname": b.dirname, "source": b.source} for b in books],
+            "length": len(books),
+            "total": completed.count(),
+            **download_counts(),
         }, 200
 
 
@@ -319,24 +218,17 @@ class DownloadStatus(Resource):
     @api.marshal_with(download_status_output)
     @login_required_api
     def get(self):
-        downloads = datas.db.session.query(datas.Book).filter_by(completed=False).count()
-        download_infos = datas.db.session.query(datas.Download).count()
-        return {
-            "downloads": downloads,
-            "download_infos": download_infos
-        }, 200
+        return download_counts(), 200
 
 
 @api.route("/login")
 class Login(Resource):
     @api.doc("login")
-    @api.expect(login_post_input)
-    @api.marshal_with(login_post_output)
+    @api.expect(credentials_input)
+    @api.marshal_with(message_output)
     def post(self):
-        args = login_post_input.parse_args()
-        username = args['username']
-        password = args['password']
-        user = login.try_login(username, password)
+        args = credentials_input.parse_args()
+        user = auth.try_login(args["username"], args["password"])
         if not user:
             return {"message": "Invalid username or password"}, 403
         login_user(user, remember=True)
@@ -346,15 +238,13 @@ class Login(Resource):
 @api.route("/signup")
 class Signup(Resource):
     @api.doc("signup")
-    @api.expect(signup_post_input)
-    @api.marshal_with(signup_post_output)
+    @api.expect(credentials_input)
+    @api.marshal_with(message_output)
     def post(self):
-        if request.headers.get('X-Forwarded-For') is not None:
+        if request.headers.get("X-Forwarded-For") is not None:
             return {"message": "Signup is disabled behind proxy"}, 403
-        args = signup_post_input.parse_args()
-        username = args['username']
-        password = args['password']
-        user = login.create_user(username, password)
+        args = credentials_input.parse_args()
+        user = auth.create_user(args["username"], args["password"])
         if not user:
             return {"message": "Signup Failed"}, 401
         login_user(user)
@@ -364,12 +254,8 @@ class Signup(Resource):
 @api.route("/logout")
 class Logout(Resource):
     @api.doc("logout")
-    @api.marshal_with(logout_post_output)
+    @api.marshal_with(message_output)
     @login_required_api
     def post(self):
         logout_user()
         return {"message": "Logout successful"}, 200
-
-
-def init():
-    pass

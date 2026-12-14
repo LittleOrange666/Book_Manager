@@ -1,11 +1,13 @@
 import pytest
 
 from conftest import ADMIN_KEY
-from modules import api, constants, datas, login
+from modules import auth
+from modules.extensions import db
+from modules.models import User
 
 
 def stored_password(username):
-    return datas.User.query.filter_by(username=username).first().password
+    return User.query.filter_by(username=username).first().password
 
 
 def test_signup_stores_hash_and_logs_in(client):
@@ -29,14 +31,14 @@ def test_signup_refused_behind_proxy(client):
 
 
 def test_login_wrong_password(client):
-    login.create_user("alice", "pw")
+    auth.create_user("alice", "pw")
     assert client.post("/api/login", data={"username": "alice", "password": "nope"}).status_code == 403
     assert client.post("/api/login", data={"username": "ghost", "password": "pw"}).status_code == 403
 
 
 def test_legacy_plaintext_password_is_rehashed_on_login(app):
-    datas.db.session.add(datas.User(username="old", password="plain-pw"))
-    datas.db.session.commit()
+    db.session.add(User(username="old", password="plain-pw"))
+    db.session.commit()
     c = app.test_client()
     assert c.post("/api/login", data={"username": "old", "password": "wrong"}).status_code == 403
     assert stored_password("old") == "plain-pw"
@@ -62,22 +64,22 @@ def test_pages_redirect_to_login(client, url):
     assert res.headers["Location"].startswith("/login")
 
 
-class TestCheckAdmin:
+class TestIsAdminRequest:
     def test_correct_key(self, app):
         with app.test_request_context():
-            assert api.check_admin({"admin_key": ADMIN_KEY})
+            assert auth.is_admin_request(ADMIN_KEY)
 
     def test_wrong_or_missing_key(self, app):
         with app.test_request_context():
-            assert not api.check_admin({"admin_key": "bad"})
-            assert not api.check_admin({"admin_key": None})
-            assert not api.check_admin({})
+            assert not auth.is_admin_request("bad")
+            assert not auth.is_admin_request(None)
+            assert not auth.is_admin_request("")
 
-    def test_empty_admin_key_disables_key_access(self, app, monkeypatch):
-        monkeypatch.setattr(constants, "admin_key", "")
+    def test_empty_admin_key_disables_key_access(self, app):
+        app.config["ADMIN_KEY"] = ""
         with app.test_request_context():
-            assert not api.check_admin({"admin_key": ""})
-            assert not api.check_admin({})
+            assert not auth.is_admin_request("")
+            assert not auth.is_admin_request(None)
 
     def test_admin_user_needs_no_key(self, admin_client, book_path):
         assert admin_client.delete("/api/book", data={"uid": "missing"}).status_code == 404

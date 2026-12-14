@@ -1,42 +1,6 @@
-import os
-from contextlib import contextmanager
-
 import sqlalchemy as sa
-from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy.orm import sessionmaker
 
-from . import server, constants
-
-app = server.app
-datafile = constants.data_path / "data.sqlite"
-sqlite_url = 'sqlite:///' + str(datafile)
-if all(k in os.environ for k in ("MYSQL_DB", "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_HOST")):
-    DB = os.environ["MYSQL_DB"]
-    USER = os.environ["MYSQL_USER"]
-    PASSWORD = os.environ["MYSQL_PASSWORD"]
-    HOST = os.environ["MYSQL_HOST"]
-    mysql_url = f"mysql+pymysql://{USER}:{PASSWORD}@{HOST}/{DB}"
-    app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-    app.config['SQLALCHEMY_DATABASE_URI'] = mysql_url
-    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
-        "pool_pre_ping": True
-    }
-elif all(k in os.environ for k in ("POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_HOST")):
-    DB = os.environ["POSTGRES_DB"]
-    USER = os.environ["POSTGRES_USER"]
-    PASSWORD = os.environ["POSTGRES_PASSWORD"]
-    HOST = os.environ["POSTGRES_HOST"]
-    postgres_url = f"postgresql+psycopg2://{USER}:{PASSWORD}@{HOST}/{DB}"
-    app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-    app.config['SQLALCHEMY_DATABASE_URI'] = postgres_url
-    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
-        "pool_pre_ping": True
-    }
-else:
-    app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = True
-    app.config['SQLALCHEMY_DATABASE_URI'] = sqlite_url
-
-db = SQLAlchemy(app)
+from .extensions import db
 
 
 class Book(db.Model):
@@ -91,22 +55,8 @@ def ensure_schema():
         conn.execute(sa.text(stmt))
 
 
-def reset_pool_after_fork(server=None, worker=None):
-    """gunicorn post_fork hook: drop connections inherited from the master (which used the DB at
-    startup and runs the background worker) so each worker opens its own. close=False leaves the
-    master's sockets untouched."""
+def dispose_pool(app):
+    """For gunicorn's post_fork: drop DB connections inherited from the master so each worker opens
+    its own. close=False leaves the master's sockets untouched."""
     with app.app_context():
         db.engine.dispose(close=False)
-
-
-@contextmanager
-def SessionContext():
-    session = sessionmaker(bind=db.engine)()
-    try:
-        yield session
-        session.commit()
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()

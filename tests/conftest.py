@@ -1,49 +1,28 @@
 """Shared fixtures.
 
-The app reads its configuration from environment variables at import time
-(modules/constants.py, modules/datas.py), so the environment is fixed here,
-before any `modules` import. Tests then get:
-
-- a fresh SQLite schema per test (`app` fixture),
-- `constants.book_path` pointing at a per-test temp dir (`book_path`),
-- cookie sessions instead of Redis,
-- a fake qBittorrent client (`qbt`) and a fake `requests` (`http`) in downloader.
+Each test gets its own app from `create_app(config_dict)`: a fresh SQLite file, its own BOOK_PATH,
+cookie sessions (no Redis), a fake qBittorrent client in `app.extensions["qbt"]` (`qbt` fixture) and a
+fake `requests` inside `modules.fetch` (`http` fixture).
 """
 import io
-import os
-import shutil
 import sys
-import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
-ROOT = Path(__file__).resolve().parent.parent
-_TMP = Path(tempfile.mkdtemp(prefix="book_manager_tests_"))
-(_TMP / "data").mkdir()
-
-for key in list(os.environ):
-    if key.startswith(("MYSQL_", "POSTGRES_")):
-        del os.environ[key]
-os.environ["DATA_PATH"] = str(_TMP / "data")
-os.environ["BOOK_PATH"] = str(_TMP / "books")
-os.environ.pop("SEED_PATH", None)
-os.environ.pop("DOWNLOAD_AUTH", None)
-os.environ["ADMIN_KEY"] = "test-admin-key"
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import bencodepy  # noqa: E402
-from flask.sessions import SecureCookieSessionInterface  # noqa: E402
+import requests  # noqa: E402
 from PIL import Image  # noqa: E402
 from qbittorrentapi import TorrentState  # noqa: E402
 
-from modules import api, constants, datas, downloader, login, route, server  # noqa: E402,F401
+from modules import auth, create_app, fetch, jobs, qbt as qbt_module  # noqa: E402
+from modules.extensions import db  # noqa: E402
+from modules.models import Book, Download  # noqa: E402
+from modules.torrents import calculate_torrent_hash  # noqa: E402
 
 ADMIN_KEY = "test-admin-key"
-
-
-def pytest_sessionfinish(session, exitstatus):
-    shutil.rmtree(_TMP, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- fakes
@@ -53,7 +32,6 @@ class FakeTorrent:
     def __init__(self, client, torrent_hash, state="downloading", save_path=""):
         self._client = client
         self.hash = torrent_hash.lower()  # qBittorrent reports lowercase hashes
-        self._torrent_hash = self.hash
         self.state = state
         self.save_path = save_path
 
@@ -88,8 +66,7 @@ class FakeQbt:
 
     def torrents_add(self, torrent_files=None, save_path=None):
         if self.add_result == "Ok.":
-            h = downloader.calculate_torrent_hash(torrent_files)
-            self.add(h).save_path = save_path
+            self.add(calculate_torrent_hash(torrent_files)).save_path = save_path
         return self.add_result
 
     def torrents_delete(self, delete_files=False, hashes=None):
@@ -115,8 +92,8 @@ class FakeResponse:
 
 
 class FakeHttp:
-    """Stands in for `requests` inside modules.downloader. Routes are (METHOD, url) -> FakeResponse."""
-    exceptions = __import__("requests").exceptions
+    """Stands in for `requests` inside modules.fetch. Routes are (METHOD, url) -> FakeResponse."""
+    exceptions = requests.exceptions
 
     def __init__(self):
         self.routes: dict[tuple[str, str], FakeResponse] = {}
@@ -164,50 +141,75 @@ def make_book_dir(root: Path, dirname: str, files=("1.jpg", "2.jpg"), inner: str
 
 
 def add_book(uid="b1", title="Book", dirname=None, completed=True, source="", torrent_hash="ABC123"):
-    book = datas.Book(uid=uid, title=title, dirname=dirname or f"{uid}_dir", completed=completed,
-                      source=source, torrent_hash=torrent_hash)
-    datas.db.session.add(book)
-    datas.db.session.commit()
+    book = Book(uid=uid, title=title, dirname=dirname or f"{uid}_dir", completed=completed,
+                source=source, torrent_hash=torrent_hash)
+    db.session.add(book)
+    db.session.commit()
     return book
+
+
+def add_download(uid="d1", link="https://api.invalid/d1", wait=0):
+    db.session.add(Download(uid=uid, title="", dirname=f"{uid}_dir", source="", auth="tok", link=link, wait=wait))
+    db.session.commit()
+
+
+def get_book(uid="b1"):
+    return Book.query.filter_by(uid=uid).first()
 
 
 # ---------------------------------------------------------------- fixtures
 
 
 @pytest.fixture
-def app(monkeypatch, tmp_path):
-    flask_app = server.app
-    flask_app.config["TESTING"] = True
-    monkeypatch.setattr(flask_app, "session_interface", SecureCookieSessionInterface())
-    monkeypatch.setattr(constants, "admin_key", ADMIN_KEY)
-    with flask_app.app_context():
-        datas.db.drop_all()
-        datas.db.create_all()
-        yield flask_app
-        datas.db.session.remove()
-
-
-@pytest.fixture
-def book_path(monkeypatch, tmp_path):
+def book_path(tmp_path):
     path = tmp_path / "books"
     path.mkdir()
-    monkeypatch.setattr(constants, "book_path", path)
     return path
 
 
 @pytest.fixture
-def qbt(monkeypatch):
+def config(tmp_path, book_path):
+    (tmp_path / "data").mkdir()
+    return {
+        "TESTING": True,
+        "SECRET_KEY": "test",
+        "BOOK_PATH": book_path,
+        "DATA_PATH": tmp_path / "data",
+        "SEED_PATH": None,
+        "QBT_BOOK_PATH": PurePosixPath("/downloads"),
+        "QBT": {"host": "qbt.invalid", "port": 1, "username": "x", "password": "x"},
+        "ADMIN_KEY": ADMIN_KEY,
+        "DOWNLOAD_AUTH": None,
+        "CLEAN_UNCOMPLETED": False,
+        "SESSION_BACKEND": "cookie",
+        "REDIS_HOST": "redis.invalid",
+        "SQLALCHEMY_DATABASE_URI": "sqlite:///" + str(tmp_path / "data" / "test.sqlite"),
+    }
+
+
+@pytest.fixture
+def app(config):
+    flask_app = create_app(config)
+    with flask_app.app_context():
+        db.create_all()
+        yield flask_app
+        db.session.remove()
+        db.engine.dispose()
+
+
+@pytest.fixture
+def qbt(app):
     fake = FakeQbt()
-    monkeypatch.setattr(downloader, "qbt_client", fake)
-    downloader.stalled_cnt.clear()
+    app.extensions[qbt_module.EXTENSION_KEY] = fake
+    jobs.stalled_cnt.clear()
     yield fake
-    downloader.stalled_cnt.clear()
+    jobs.stalled_cnt.clear()
 
 
 @pytest.fixture
 def http(monkeypatch):
     fake = FakeHttp()
-    monkeypatch.setattr(downloader, "requests", fake)
+    monkeypatch.setattr(fetch, "requests", fake)
     return fake
 
 
@@ -218,7 +220,7 @@ def client(app):
 
 @pytest.fixture
 def user_client(app):
-    login.create_user("reader", "reader-pw")
+    auth.create_user("reader", "reader-pw")
     c = app.test_client()
     assert c.post("/api/login", data={"username": "reader", "password": "reader-pw"}).status_code == 200
     return c
@@ -226,7 +228,7 @@ def user_client(app):
 
 @pytest.fixture
 def admin_client(app):
-    login.create_user("boss", "boss-pw", is_admin=True)
+    auth.create_user("boss", "boss-pw", is_admin=True)
     c = app.test_client()
     assert c.post("/api/login", data={"username": "boss", "password": "boss-pw"}).status_code == 200
     return c

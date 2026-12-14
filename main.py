@@ -1,15 +1,11 @@
 import os
-import shutil
 import threading
 
 from gunicorn.app.base import BaseApplication
 from loguru import logger
 
-from modules import server, datas, constants, route, api, downloader, login
-
-app = server.app
-
-do_clean = os.getenv("CLEAN_UNCOMPLETED", "false").lower() == "true"
+from modules import create_app, jobs, library, models, qbt
+from modules.extensions import db
 
 
 class StandaloneApplication(BaseApplication):
@@ -29,50 +25,25 @@ class StandaloneApplication(BaseApplication):
 
 
 def main():
-    if not downloader.init():
-        print("Failed to initialize downloader module.")
-        return
+    app = create_app()
     with app.app_context():
-        datas.db.create_all()
-        datas.ensure_schema()
-        if not constants.admin_key:
+        if not qbt.check_login():
+            logger.error("Failed to log in to qBittorrent.")
+            return
+        db.create_all()
+        models.ensure_schema()
+        if not app.config["ADMIN_KEY"]:
             logger.warning("ADMIN_KEY is not set: write APIs are restricted to logged-in admin users.")
-        login.init()
-        api.init()
-        route.init()
-        if do_clean:
-            bads = datas.Book.query.filter_by(completed=False).all()
-            for bad in bads:
-                try:
-                    torrent = downloader.qbt_client.torrents_info(hashes=bad.torrent_hash)
-                    if torrent and torrent[0].state_enum.is_complete:
-                        downloader.qbt_client.torrents_delete(hashes=bad.torrent_hash)
-                        downloader.resolve(datas.db.session, bad.uid)
-                        continue
-                except Exception as e:
-                    logger.error(f"Error checking torrent status for {bad.title} - {bad.uid}: {e}")
-                path = constants.book_path / bad.dirname
-                if path.exists() and path.is_dir():
-                    shutil.rmtree(path)
-                hash_val = bad.torrent_hash
-                if hash_val:
-                    try:
-                        downloader.qbt_client.torrents_delete(hashes=hash_val)
-                    except Exception as e:
-                        logger.error(f"Error deleting uncompleted torrent for {bad.title} - {bad.uid}: {e}")
-                logger.info(f"Removing uncompleted book record: {bad.title} - {bad.uid}")
-                datas.db.session.delete(bad)
-            for last in downloader.qbt_client.torrents.info.all():
-                last.delete()
-        downloader.prune_missing_books(datas.db.session)
-        datas.db.session.commit()
-    threading.Thread(target=downloader.background_worker, daemon=True).start()
-    port = os.environ.get('SERVER_PORT', '5000')
+        if app.config["CLEAN_UNCOMPLETED"]:
+            jobs.run_cycle(jobs.clean_uncompleted)
+        jobs.run_cycle(library.prune_missing_books)
+    threading.Thread(target=jobs.run_forever, args=(app,), daemon=True).start()
     options = {
-        'bind': '%s:%s' % ('[::]', str(port)),
+        'bind': f"[::]:{os.environ.get('SERVER_PORT', '5000')}",
         'workers': 4,
         'timeout': 120,
-        'post_fork': datas.reset_pool_after_fork,
+        # The master already used the DB (startup + background thread) before forking.
+        'post_fork': lambda server, worker: models.dispose_pool(app),
     }
     StandaloneApplication(app, options).run()
 

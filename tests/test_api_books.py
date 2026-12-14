@@ -3,7 +3,9 @@ import io
 import pytest
 
 from conftest import ADMIN_KEY, add_book, make_book_dir, make_torrent
-from modules import datas, downloader
+from modules.extensions import db
+from modules.models import Book, Download
+from modules.torrents import calculate_torrent_hash
 
 
 def index_uids(c, **params):
@@ -20,8 +22,8 @@ class TestIndex:
         for i in range(3):
             add_book(uid=f"b{i}")
         add_book(uid="pending", completed=False)
-        datas.db.session.add(datas.Download(uid="d1", title="", dirname="d", source="", auth="", link="l", wait=0))
-        datas.db.session.commit()
+        db.session.add(Download(uid="d1", title="", dirname="d", source="", auth="", link="l", wait=0))
+        db.session.commit()
         data = user_client.get("/api/index").get_json()
         assert [b["uid"] for b in data["books"]] == ["b2", "b1", "b0"]
         assert (data["length"], data["total"], data["downloads"], data["download_infos"]) == (3, 3, 1, 1)
@@ -80,11 +82,11 @@ class TestUpload:
     def test_starts_download(self, client, qbt, book_path):
         torrent = make_torrent(name="Torrent Name")
         assert upload(client, torrent=torrent, admin_key=ADMIN_KEY, source="src").status_code == 200
-        book = datas.Book.query.filter_by(uid="b1").one()
+        book = Book.query.filter_by(uid="b1").one()
         assert book.completed is False
         assert book.title == "Torrent Name"  # taken from the torrent when no title is given
         assert book.dirname.startswith("b1_")
-        assert book.torrent_hash == downloader.calculate_torrent_hash(torrent)
+        assert book.torrent_hash == calculate_torrent_hash(torrent)
         added = qbt.torrents[book.torrent_hash.lower()]
         assert added.save_path.replace("\\", "/") == f"/downloads/{book.dirname}"
 
@@ -93,7 +95,7 @@ class TestUpload:
         add_book(uid="b1", dirname="b1_old")
         assert upload(client, admin_key=ADMIN_KEY, title="New").status_code == 200
         assert not old_dir.exists()
-        book = datas.Book.query.filter_by(uid="b1").one()
+        book = Book.query.filter_by(uid="b1").one()
         assert (book.title, book.completed) == ("New", False)
 
     def test_reupload_replaces_pending_torrent(self, client, qbt, book_path):
@@ -111,7 +113,7 @@ class TestMigrate:
         make_book_dir(book_path, "legacy")
         res = client.put("/api/book", data={"uid": "u", "title": "T", "dirname": "legacy", "admin_key": ADMIN_KEY})
         assert res.status_code == 200
-        book = datas.Book.query.filter_by(uid="u").one()
+        book = Book.query.filter_by(uid="u").one()
         assert (book.completed, book.torrent_hash) == (True, "UNKNOWN")
 
     def test_missing_dir_and_duplicate(self, client, book_path):
@@ -128,7 +130,7 @@ def test_delete_removes_dir_and_row(client, book_path):
     assert client.delete("/api/book", data={"uid": "b1"}).status_code == 403
     assert client.delete("/api/book", data={"uid": "b1", "admin_key": ADMIN_KEY}).status_code == 200
     assert not d.exists()
-    assert datas.Book.query.count() == 0
+    assert Book.query.count() == 0
     assert client.delete("/api/book", data={"uid": "b1", "admin_key": ADMIN_KEY}).status_code == 404
 
 
@@ -148,6 +150,6 @@ def test_prepare_queues_download_and_keeps_old_book(client, qbt, book_path):
     assert res.status_code == 200
     # the old copy is only replaced once the download actually starts (see test_downloader)
     assert old_dir.exists()
-    assert datas.Book.query.filter_by(uid="b1", completed=True).count() == 1
-    dl = datas.Download.query.filter_by(uid="b1").one()
+    assert Book.query.filter_by(uid="b1", completed=True).count() == 1
+    dl = Download.query.filter_by(uid="b1").one()
     assert (dl.link, dl.auth, dl.title) == ("https://dl.invalid/api", "tok", "")

@@ -21,7 +21,8 @@ def main():
         "MYSQL_USER": "bookmanageruser",
         "MYSQL_PASSWORD": os.getenv("DB_PASSWORD", "password"),
         "MYSQL_HOST": "localhost:3306",
-        "BOOK_PATH": os.getenv("BOOK_PATH", "./books")
+        "BOOK_PATH": os.getenv("BOOK_PATH", "./books"),
+        "SESSION_BACKEND": "cookie",  # the test compose file has no Redis
     }
     print(envs)
     os.system("docker compose down")
