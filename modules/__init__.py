@@ -25,8 +25,11 @@ def create_app(config: dict | None = None) -> Flask:
     _init_session(app)
 
     from . import api, auth, views
-    from .extensions import db
+    from .extensions import db, migrate
     db.init_app(app)
+    # render_as_batch: SQLite cannot ALTER columns in place; compare_type: autogenerate sees type changes.
+    migrate.init_app(app, db, directory=str(config_module.BASE_PATH / "migrations"),
+                     render_as_batch=True, compare_type=True)
     auth.init_app(app)
     app.register_blueprint(views.bp)
     app.register_blueprint(api.bp)

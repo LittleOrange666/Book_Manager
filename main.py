@@ -4,8 +4,7 @@ import threading
 from gunicorn.app.base import BaseApplication
 from loguru import logger
 
-from modules import create_app, jobs, library, models, qbt
-from modules.extensions import db
+from modules import create_app, jobs, library, models, qbt, schema
 
 
 class StandaloneApplication(BaseApplication):
@@ -30,8 +29,7 @@ def main():
         if not qbt.check_login():
             logger.error("Failed to log in to qBittorrent.")
             return
-        db.create_all()
-        models.ensure_schema()
+        schema.upgrade_database()
         if not app.config["ADMIN_KEY"]:
             logger.warning("ADMIN_KEY is not set: write APIs are restricted to logged-in admin users.")
         if app.config["CLEAN_UNCOMPLETED"]:
