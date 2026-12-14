@@ -91,6 +91,14 @@ def ensure_schema():
         conn.execute(sa.text(stmt))
 
 
+def reset_pool_after_fork(server=None, worker=None):
+    """gunicorn post_fork hook: drop connections inherited from the master (which used the DB at
+    startup and runs the background worker) so each worker opens its own. close=False leaves the
+    master's sockets untouched."""
+    with app.app_context():
+        db.engine.dispose(close=False)
+
+
 @contextmanager
 def SessionContext():
     session = sessionmaker(bind=db.engine)()

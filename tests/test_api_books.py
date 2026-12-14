@@ -140,13 +140,14 @@ def test_pull_moves_book_to_top(user_client, book_path):
     assert index_uids(user_client) == ["b0", "b2", "b1"]
 
 
-def test_prepare_queues_download(client, qbt, book_path):
+def test_prepare_queues_download_and_keeps_old_book(client, qbt, book_path):
     old_dir = make_book_dir(book_path, "b1_old")
     add_book(uid="b1", dirname="b1_old")
     res = client.post("/api/book/prepare", data={
         "uid": "b1", "link": "https://dl.invalid/api", "auth": "tok", "admin_key": ADMIN_KEY})
     assert res.status_code == 200
-    assert not old_dir.exists()
-    assert datas.Book.query.count() == 0
+    # the old copy is only replaced once the download actually starts (see test_downloader)
+    assert old_dir.exists()
+    assert datas.Book.query.filter_by(uid="b1", completed=True).count() == 1
     dl = datas.Download.query.filter_by(uid="b1").one()
     assert (dl.link, dl.auth, dl.title) == ("https://dl.invalid/api", "tok", "")

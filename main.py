@@ -45,8 +45,7 @@ def main():
             for bad in bads:
                 try:
                     torrent = downloader.qbt_client.torrents_info(hashes=bad.torrent_hash)
-                    if torrent and torrent[0].state in ['uploading', 'pausedUP', 'queuedUP', 'stalledUP',
-                                                        'checkingUP']:
+                    if torrent and torrent[0].state_enum.is_complete:
                         downloader.qbt_client.torrents_delete(hashes=bad.torrent_hash)
                         downloader.resolve(datas.db.session, bad.uid)
                         continue
@@ -65,12 +64,7 @@ def main():
                 datas.db.session.delete(bad)
             for last in downloader.qbt_client.torrents.info.all():
                 last.delete()
-        others = datas.Book.query.filter_by(completed=True).all()
-        for item in others:
-            path = constants.book_path / item.dirname
-            if not path.exists() or not path.is_dir():
-                logger.info(f"Removing missing book record: {item.title} - {item.uid}")
-                datas.db.session.delete(item)
+        downloader.prune_missing_books(datas.db.session)
         datas.db.session.commit()
     threading.Thread(target=downloader.background_worker, daemon=True).start()
     port = os.environ.get('SERVER_PORT', '5000')
@@ -78,6 +72,7 @@ def main():
         'bind': '%s:%s' % ('[::]', str(port)),
         'workers': 4,
         'timeout': 120,
+        'post_fork': datas.reset_pool_after_fork,
     }
     StandaloneApplication(app, options).run()
 

@@ -58,6 +58,12 @@ class TestResolve:
         assert sorted(p.name for p in d.iterdir()) == ["1.jpg", "2.jpg", "icon.ico"]
         assert book().completed is True
 
+    def test_flat_files_left_in_place(self, app, book_path):
+        d = make_book_dir(book_path, "b1_dir", files=("1.jpg", "2.jpg"))
+        add_book(uid="b1", completed=False)
+        downloader.resolve(datas.db.session, "b1")
+        assert sorted(p.name for p in d.iterdir()) == ["1.jpg", "2.jpg", "icon.ico"]
+
     def test_prefers_tmp_dir(self, app, book_path):
         d = make_book_dir(book_path, "b1_dir", files=("1.jpg",), inner="TMP_DIR")
         (d / "aaa_partial").mkdir()
@@ -117,9 +123,6 @@ class TestScanTorrents:
         assert qbt.bottomed == ["AAAA"]
         assert not downloader.stalled_cnt
 
-    # --- known bugs (phase 3); xfail_strict makes these fail loudly once fixed
-
-    @pytest.mark.xfail(reason="pausedUP/stoppedUP are not is_uploading, so stopped-after-finish torrents never complete")
     @pytest.mark.parametrize("state", ["pausedUP", "stoppedUP"])
     def test_stopped_finished_torrent_completes_book(self, app, book_path, qbt, state):
         make_book_dir(book_path, "b1_dir", inner="Name")
@@ -128,14 +131,38 @@ class TestScanTorrents:
         scan()
         assert book().completed is True
 
-    @pytest.mark.xfail(reason="resolve() raises on an empty dir after the torrent was already deleted")
-    def test_finished_torrent_with_empty_dir_does_not_crash_scan(self, app, book_path, qbt):
-        (book_path / "b1_dir").mkdir()
+    @pytest.mark.parametrize("setup", ["empty", "missing"])
+    def test_finished_torrent_with_empty_or_missing_dir_does_not_crash_scan(self, app, book_path, qbt, setup):
+        if setup == "empty":
+            (book_path / "b1_dir").mkdir()
         add_book(uid="b1", completed=False, torrent_hash="AAAA")
+        make_book_dir(book_path, "b2_dir", inner="Name")
+        add_book(uid="b2", completed=False, torrent_hash="BBBB")
         qbt.add("AAAA", state="uploading")
+        qbt.add("BBBB", state="uploading")
         scan()
+        assert book("b1").completed is True
+        assert book("b2").completed is True
 
-    @pytest.mark.xfail(reason="errored-torrent lookup compares lowercase qBittorrent hash with uppercase DB hash")
+    def test_resolve_error_does_not_abort_other_books(self, app, book_path, qbt, monkeypatch):
+        make_book_dir(book_path, "b1_dir", inner="Name")
+        make_book_dir(book_path, "b2_dir", inner="Name")
+        add_book(uid="b1", completed=False, torrent_hash="AAAA")
+        add_book(uid="b2", completed=False, torrent_hash="BBBB")
+        qbt.add("AAAA", state="uploading")
+        qbt.add("BBBB", state="uploading")
+        real_resolve = downloader.resolve
+
+        def flaky(dbsession, uid):
+            if uid == "b1":
+                raise OSError("disk hiccup")
+            return real_resolve(dbsession, uid)
+
+        monkeypatch.setattr(downloader, "resolve", flaky)
+        scan()
+        assert book("b1").completed is True
+        assert (book_path / "b2_dir" / "icon.ico").exists()
+
     def test_errored_torrent_removes_book_in_same_scan(self, app, book_path, qbt):
         add_book(uid="b1", completed=False, torrent_hash="AAAA")
         qbt.add("AAAA", state="error")
@@ -172,12 +199,37 @@ class TestScanDownloads:
         assert [c[1] for c in http.calls] == ["https://api.invalid/d1"]
         assert datas.Download.query.filter_by(uid="d1").one().wait > time.time()
 
-    @pytest.mark.xfail(reason="non-JSON response raises out of scan_downloads instead of backing off")
-    def test_non_json_response_backs_off(self, app, book_path, qbt, http):
+    @pytest.mark.parametrize("response", [
+        FakeResponse(content=b"<html>"),
+        FakeResponse(json_data={"no_url": 1}),
+    ])
+    def test_bad_info_response_backs_off(self, app, book_path, qbt, http, response):
         add_download()
-        http.routes[("POST", "https://api.invalid/d1")] = FakeResponse(content=b"<html>")
+        http.routes[("POST", "https://api.invalid/d1")] = response
         downloader.scan_downloads(datas.db.session)
         assert datas.Download.query.one().wait > time.time()
+
+    def test_invalid_torrent_backs_off_and_keeps_old_book(self, app, book_path, qbt, http):
+        old_dir = make_book_dir(book_path, "d1_old")
+        add_book(uid="d1", dirname="d1_old")
+        add_download()
+        http.routes[("POST", "https://api.invalid/d1")] = FakeResponse(json_data={"url": "https://cdn.invalid/t"})
+        http.routes[("GET", "https://cdn.invalid/t")] = FakeResponse(content=b"not a torrent")
+        downloader.scan_downloads(datas.db.session)
+        datas.db.session.commit()
+        assert datas.Download.query.one().wait > time.time()
+        assert old_dir.exists() and book("d1").completed is True
+
+    def test_success_replaces_old_book(self, app, book_path, qbt, http):
+        old_dir = make_book_dir(book_path, "d1_old")
+        add_book(uid="d1", dirname="d1_old")
+        add_download()
+        http.routes[("POST", "https://api.invalid/d1")] = FakeResponse(json_data={"url": "https://cdn.invalid/t"})
+        http.routes[("GET", "https://cdn.invalid/t")] = FakeResponse(content=make_torrent())
+        downloader.scan_downloads(datas.db.session)
+        datas.db.session.commit()
+        assert not old_dir.exists()
+        assert book("d1").completed is False and book("d1").dirname == "d1_dir"
 
 
 def test_two_step_download_keeps_auth_on_first_request_only(monkeypatch, http):
@@ -189,7 +241,6 @@ def test_two_step_download_keeps_auth_on_first_request_only(monkeypatch, http):
     assert "Authorization" not in http.calls[1][2]
 
 
-@pytest.mark.xfail(reason="start_download deletes the old book before the new torrent is accepted, and the API still says 200")
 def test_failed_reupload_keeps_old_book(client, qbt, book_path):
     from conftest import ADMIN_KEY
     old_dir = make_book_dir(book_path, "b1_old")
@@ -197,5 +248,45 @@ def test_failed_reupload_keeps_old_book(client, qbt, book_path):
     qbt.add_result = "Fails."
     res = client.post("/api/book", content_type="multipart/form-data", data={
         "uid": "b1", "admin_key": ADMIN_KEY, "file": (io.BytesIO(make_torrent()), "x.torrent")})
+    assert res.status_code == 502
     assert old_dir.exists()
-    assert res.status_code != 200
+    assert book("b1").completed is True
+
+
+def test_invalid_torrent_upload_400(client, qbt, book_path):
+    from conftest import ADMIN_KEY
+    res = client.post("/api/book", content_type="multipart/form-data", data={
+        "uid": "b1", "admin_key": ADMIN_KEY, "file": (io.BytesIO(b"garbage"), "x.torrent")})
+    assert res.status_code == 400
+    assert not qbt.torrents and book("b1") is None
+
+
+# ---------------------------------------------------------------- startup prune / fork hook
+
+
+class TestPruneMissingBooks:
+    def test_removes_only_missing_dirs(self, app, book_path):
+        make_book_dir(book_path, "b1_dir")
+        add_book(uid="b1")
+        add_book(uid="gone")
+        add_book(uid="pending", completed=False)
+        assert downloader.prune_missing_books(datas.db.session) == 1
+        datas.db.session.commit()
+        assert sorted(b.uid for b in datas.Book.query.all()) == ["b1", "pending"]
+
+    @pytest.mark.parametrize("state", ["empty", "missing"])
+    def test_skipped_when_library_not_mounted(self, app, book_path, state):
+        if state == "missing":
+            book_path.rmdir()
+        add_book(uid="b1")
+        add_book(uid="b2")
+        assert downloader.prune_missing_books(datas.db.session) == 0
+        assert datas.Book.query.count() == 2
+
+
+def test_reset_pool_after_fork_gives_fresh_pool(app):
+    datas.db.session.execute(datas.sa.text("SELECT 1"))
+    before = datas.db.engine.pool
+    datas.reset_pool_after_fork(None, None)
+    assert datas.db.engine.pool is not before
+    datas.db.session.execute(datas.sa.text("SELECT 1"))

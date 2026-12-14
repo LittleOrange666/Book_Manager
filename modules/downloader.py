@@ -49,23 +49,37 @@ def convert_to_ico(input_path, output_path, size=256):
     logger.debug(f"created ico file from {input_path!r} to {output_path!r}")
 
 
+def _inner_dir(path):
+    """The directory whose contents should be lifted into the book dir, or None if files are already flat."""
+    if (path / "TMP_DIR").is_dir():
+        return path / "TMP_DIR"
+    entries = list(path.iterdir())
+    if len(entries) == 1 and entries[0].is_dir():
+        return entries[0]
+    return None
+
+
 def resolve(dbsession, uid):
     info = dbsession.query(datas.Book).filter_by(uid=uid).first()
     info.completed = True
     path = constants.book_path / info.dirname
-    if path.exists() and path.is_dir():
-        inner_dirs = list(path.iterdir())
-        inner_dir = inner_dirs[0]
-        if (path / "TMP_DIR").exists():
-            inner_dir = path / "TMP_DIR"
-        for f in inner_dir.iterdir():
-            shutil.move(str(f), str(path / f.name))
+    if path.is_dir():
+        inner_dir = _inner_dir(path)
+        if inner_dir is not None:
+            for f in inner_dir.iterdir():
+                shutil.move(str(f), str(path / f.name))
+            inner_dir.rmdir()
         files = [f for f in path.iterdir() if f.suffix[1:].lower() in constants.exts]
         files.sort(key=lambda x: x.stem)
         if files:
-            icon_file = files[0].name
-            convert_to_ico(path / icon_file, path / "icon.ico")
-        inner_dir.rmdir()
+            try:
+                convert_to_ico(files[0], path / "icon.ico")
+            except Exception:
+                logger.exception(f"Failed to create icon for {info.title} - {uid}")
+        else:
+            logger.warning(f"No images found for {info.title} - {uid} in {path}")
+    else:
+        logger.warning(f"Book directory missing for {info.title} - {uid}: {path}")
     logger.info(f"Complete downloading {info.title} - {uid}")
     dbsession.add(info)
 
@@ -82,8 +96,11 @@ def do_download(download: datas.Download, dbsession) -> bool:
     except requests.exceptions.RequestException:
         logger.exception(f"Network error while downloading torrent info for {download.title} - {download.uid}")
         return False
-    dat = res.json()
-    url1 = dat["url"]
+    try:
+        url1 = res.json()["url"]
+    except (ValueError, KeyError, TypeError):
+        logger.warning(f"Unexpected torrent info response for {download.title} - {download.uid}: {res.text[:200]!r}")
+        return False
     try:
         res2 = requests.get(url1, timeout=30)
         if res2.status_code != 200:
@@ -92,8 +109,8 @@ def do_download(download: datas.Download, dbsession) -> bool:
     except requests.exceptions.RequestException:
         logger.exception(f"Network error while downloading torrent file for {download.title} - {download.uid}")
         return False
-    start_download(file_content=res2.content, title=download.title, uid=download.uid, dirname=download.dirname,source=download.source, dbsession=dbsession)
-    return True
+    return start_download(file_content=res2.content, title=download.title, uid=download.uid, dirname=download.dirname,
+                          source=download.source, dbsession=dbsession)
 
 Download_info = tuple[str,Literal["two_step","direct"],Literal["zip"]]
 
@@ -194,6 +211,27 @@ unknown	Unknown status
 """
 
 
+def prune_missing_books(dbsession) -> int:
+    """Delete completed Book rows whose directory is gone. Returns how many were removed.
+
+    Skipped entirely when the library dir is missing or empty while books are recorded: that
+    usually means the BOOK_PATH volume is not mounted, and pruning would wipe the whole library.
+    """
+    books = dbsession.query(datas.Book).filter_by(completed=True).all()
+    root = constants.book_path
+    if books and (not root.is_dir() or not any(root.iterdir())):
+        logger.error(f"Book directory {root} is missing or empty but {len(books)} books are recorded; "
+                     f"skipping cleanup. Is BOOK_PATH mounted?")
+        return 0
+    removed = 0
+    for item in books:
+        if not (root / item.dirname).is_dir():
+            logger.info(f"Removing missing book record: {item.title} - {item.uid}")
+            dbsession.delete(item)
+            removed += 1
+    return removed
+
+
 stalled_cnt: dict[str, int] = defaultdict(int)
 BREAK_THRESHOLD = 15
 
@@ -227,7 +265,8 @@ def scan_torrents(dbsession: Session):
                 rms.append(book.uid)
                 continue
             torrent = torrents[0]
-            if torrent.state_enum.is_uploading:
+            # is_complete also covers pausedUP/stoppedUP (qBittorrent set to stop when finished).
+            if torrent.state_enum.is_complete:
                 torrent.delete()
                 uids.append(book.uid)
             elif torrent.state_enum is TorrentState.QUEUED_DOWNLOAD:
@@ -274,12 +313,20 @@ def scan_torrents(dbsession: Session):
                     torrent.delete()
     for uid in uids:
         cnt -= 1
-        resolve(dbsession, uid)
+        # The torrent is already gone from qBittorrent: never let one book abort (and roll back) the whole scan.
+        try:
+            resolve(dbsession, uid)
+        except Exception:
+            logger.exception(f"Error resolving finished book {uid}; keeping it as completed")
+            book = dbsession.query(datas.Book).filter_by(uid=uid).first()
+            if book:
+                book.completed = True
     for torrent in qbt_client.torrents_info(status_filter="errored"):
         logger.warning(f"Detected errored torrent with hash {torrent.hash}. Marking as deleted.")
         torrent.delete()
-        book = dbsession.query(datas.Book).filter_by(torrent_hash=torrent.hash).first()
-        if book:
+        # DB hashes are uppercase (calculate_torrent_hash); qBittorrent reports lowercase.
+        book = dbsession.query(datas.Book).filter_by(torrent_hash=torrent.hash.upper()).first()
+        if book and book.uid not in rms:
             logger.warning(f"Found book record for errored torrent {book.title} - {book.uid}. Marking as removed.")
             rms.append(book.uid)
     for uid in rms:
@@ -305,7 +352,12 @@ def scan_downloads(dbsession: Session):
             continue
         if bad:
             continue
-        res = do_download(download, dbsession)
+        try:
+            with dbsession.begin_nested():  # undo partial DB changes if this download fails
+                res = do_download(download, dbsession)
+        except Exception:
+            logger.exception(f"Error processing download {download.title} - {download.uid}")
+            res = False
         if res:
             uids.append(download.uid)
         else:
@@ -349,7 +401,7 @@ def calculate_torrent_hash(torrent_bytes: bytes) -> str:
         info_hash = hashlib.sha1(info_data).hexdigest().upper()
         return info_hash
     except Exception as e:
-        raise Exception(f"Failed to calculate torrent hash: {e}")
+        raise ValueError(f"Failed to calculate torrent hash: {e}")
 
 
 def extract_torrent_title(torrent_bytes):
@@ -366,36 +418,35 @@ def extract_torrent_title(torrent_bytes):
         raise ValueError(f"Error extracting title: {e}")
 
 
-def start_download(file_content: bytes, title: str, uid: str, dirname: str, source: str, dbsession = None):
+def start_download(file_content: bytes, title: str, uid: str, dirname: str, source: str, dbsession = None) -> bool:
+    """Add a torrent and record its Book. Returns False if qBittorrent refused it.
+
+    Raises ValueError if file_content is not a valid torrent. An existing book with the same uid is
+    replaced, but a completed one is only removed after the new torrent has been accepted.
+    """
     session = datas.db.session if dbsession is None else dbsession
+    hash_val = calculate_torrent_hash(file_content)  # also validates the torrent before touching anything
+    if not title:
+        title = extract_torrent_title(file_content)
     old = session.query(datas.Book).filter_by(uid=uid).first()
+    if old and not old.completed:
+        # Nothing usable is lost, and it must go first in case the new torrent has the same hash.
+        try:
+            qbt_client.torrents_delete(delete_files=True, hashes=old.torrent_hash)
+        except Exception as e:
+            logger.exception(f"Error deleting old torrent for {old.title} - {uid}: {e}")
+    res = qbt_client.torrents_add(torrent_files=file_content, save_path=str(constants.inner_book_path / dirname))
+    if res != "Ok.":
+        logger.error(f"Failed to add torrent for {title} - {uid}: {res}")
+        return False
     if old:
         if old.completed:
             path = constants.book_path / old.dirname
-            if path.exists() and path.is_dir():
+            if path.is_dir():
                 logger.info(f"Removing old one {old.title} - {uid}")
                 shutil.rmtree(path)
-        else:
-            try:
-                qbt_client.torrents_delete(delete_files=True, hashes=old.torrent_hash)
-            except Exception as e:
-                logger.exception(f"Error deleting old torrent for {old.title} - {uid}: {e}")
         session.delete(old)
         session.flush()
-    hash_val = calculate_torrent_hash(file_content)
-    res = qbt_client.torrents_add(torrent_files=file_content, save_path=str(constants.inner_book_path / dirname))
-    if res != "Ok.":
-        logger.exception(f"Failed to add torrent for {title} - {uid}: {res}")
-        return
-    if not title:
-        try:
-            title = extract_torrent_title(file_content)
-        except Exception as e:
-            logger.exception(f"Failed to extract title from torrent for {uid}: {e}")
-            return
-    if not hash_val:
-        logger.exception(f"Failed to retrieve torrent hash for {title} - {uid}")
-        return
     logger.debug(f"Torrent hash for {title} - {uid}: {hash_val}")
     if constants.seed_valid:
         filepath = constants.seed_path / f"{uid}.torrent"
@@ -408,24 +459,13 @@ def start_download(file_content: bytes, title: str, uid: str, dirname: str, sour
         datas.db.session.commit()
     else:
         session.flush()
+    return True
 
 def prepare_download(title: str, uid: str, dirname: str, source: str, auth: str, link: str):
+    # An existing Book with this uid stays until start_download() replaces it, so a failing
+    # download link never costs the old copy.
     old = datas.Download.query.filter_by(uid=uid).first()
     if old:
-        datas.db.session.delete(old)
-        datas.db.session.flush()
-    old = datas.Book.query.filter_by(uid=uid).first()
-    if old:
-        if old.completed:
-            path = constants.book_path / old.dirname
-            if path.exists() and path.is_dir():
-                logger.info(f"Removing old one {old.title} - {uid}")
-                shutil.rmtree(path)
-        else:
-            try:
-                qbt_client.torrents_delete(delete_files=True, hashes=old.torrent_hash)
-            except Exception as e:
-                logger.exception(f"Error deleting old torrent for {old.title} - {uid}: {e}")
         datas.db.session.delete(old)
         datas.db.session.flush()
     logger.debug(f"Prepared download for {title} - {uid}, source: {source}")

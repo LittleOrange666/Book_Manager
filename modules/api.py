@@ -174,13 +174,18 @@ class BookIndex(Resource):
         if not check_admin(args):
             return {"message": "admin required"}, 403
         dirname = args['uid'] + "_" + uuid.uuid4().hex
-        downloader.start_download(
-            file_content=args['file'].read(),
-            title=args.get('title', ""),
-            uid=args['uid'],
-            dirname=dirname,
-            source=args.get('source', "")
-        )
+        try:
+            ok = downloader.start_download(
+                file_content=args['file'].read(),
+                title=args.get('title', ""),
+                uid=args['uid'],
+                dirname=dirname,
+                source=args.get('source', "")
+            )
+        except ValueError as e:
+            return {"message": f"Invalid torrent file: {e}"}, 400
+        if not ok:
+            return {"message": "qBittorrent refused the torrent"}, 502
         return {"message": "Book download started"}, 200
 
     @api.doc("migrate_book")
