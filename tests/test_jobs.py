@@ -8,7 +8,7 @@ from qbittorrentapi.torrents import TorrentsAddedMetadata
 
 from conftest import (ADMIN_KEY, FakeResponse, add_book, add_download, get_book, jpeg_bytes, make_book_dir,
                       make_torrent)
-from modules import fetch, jobs, library, models
+from modules import downloads, fetch, jobs, library, models
 from modules.extensions import db
 from modules.models import Book, Status
 from modules.torrents import calculate_torrent_hash, extract_torrent_title
@@ -279,6 +279,31 @@ class TestScanDownloads:
         book = get_book("d1")
         assert (book.ready, book.status) == (False, Status.DOWNLOADING)
         assert book.dirname.startswith("d1_") and book.dirname != "d1_old"
+
+    def test_failure_after_add_removes_new_torrent_and_files(self, app, book_path, qbt, http, monkeypatch):
+        # The old copy cannot be removed (e.g. owned by another uid): the retry must not leave the torrent
+        # it just added, or the files that torrent downloaded, behind on every attempt.
+        old_dir = make_book_dir(book_path, "d1_old")
+        add_book(uid="d1", dirname="d1_old")
+        add_download()
+        route_torrent(http)
+        monkeypatch.setattr(downloads, "new_dirname", lambda uid: f"{uid}_new")
+
+        def remove_files(book):
+            (book_path / "d1_new").mkdir()  # qBittorrent already started writing here
+            raise PermissionError(13, "Permission denied", str(book_path / book.dirname))
+
+        monkeypatch.setattr(library, "remove_files", remove_files)
+        for _ in range(2):
+            Book.query.filter_by(uid="d1").first().retry_at = None
+            scan_downloads()
+            assert not qbt.torrents
+            assert not (book_path / "d1_new").exists()
+        assert len(qbt.deleted) == 2
+        book = get_book("d1")
+        assert (book.ready, book.dirname, book.status) == (True, "d1_old", Status.QUEUED)
+        assert book.retry_at > time.time()
+        assert old_dir.exists()
 
 
 # ---------------------------------------------------------------- upload edge cases / startup helpers

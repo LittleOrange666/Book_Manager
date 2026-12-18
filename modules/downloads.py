@@ -1,4 +1,5 @@
 """Starting and queueing downloads. Functions here only flush; the caller commits."""
+import shutil
 import time
 import uuid
 
@@ -41,11 +42,27 @@ def _add_accepted(res) -> bool:
         return False
 
 
+def _undo_add(hash_val: str, dirname: str, title: str, uid: str):
+    """Take back a torrent start_download() added, with whatever it downloaded so far.
+
+    Without this, a failure after the add (and the caller's rollback) leaves an untracked torrent
+    downloading into an untracked directory, and every retry adds another copy.
+    """
+    try:
+        qbt.client().torrents_delete(delete_files=True, hashes=hash_val)
+    except Exception:
+        logger.exception(f"Error removing the torrent just added for {title} - {uid}")
+    path = library.root() / dirname
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def start_download(file_content: bytes, title: str | None, uid: str, source: str | None) -> bool:
     """Add a torrent to qBittorrent and point the uid's Book at it. Returns False if qBittorrent refused it.
 
     Raises ValueError if file_content is not a valid torrent. If the book has a readable copy, its
-    files are only removed after the new torrent has been accepted.
+    files are only removed after the new torrent has been accepted. If anything fails after the add,
+    the new torrent and its files are removed again before the error propagates.
     """
     hash_val = calculate_torrent_hash(file_content)  # also validates the torrent before touching anything
     if not title:
@@ -64,22 +81,26 @@ def start_download(file_content: bytes, title: str | None, uid: str, source: str
     if not _add_accepted(res):
         logger.error(f"Failed to add torrent for {title} - {uid}: {res}")
         return False
-    if book is None:
-        book = Book(uid=uid)
-        db.session.add(book)
-    elif book.ready:
-        library.remove_files(book)
-    book.title = title
-    book.source = source
-    book.dirname = dirname
-    book.ready = False
-    book.status = Status.DOWNLOADING
-    book.torrent_hash = hash_val
-    book.clear_job()
-    seed_path = current_app.config["SEED_PATH"]
-    if seed_path is not None:
-        (seed_path / f"{uid}.torrent").write_bytes(file_content)
-    db.session.flush()
+    try:
+        if book is None:
+            book = Book(uid=uid)
+            db.session.add(book)
+        elif book.ready:
+            library.remove_files(book)
+        book.title = title
+        book.source = source
+        book.dirname = dirname
+        book.ready = False
+        book.status = Status.DOWNLOADING
+        book.torrent_hash = hash_val
+        book.clear_job()
+        seed_path = current_app.config["SEED_PATH"]
+        if seed_path is not None:
+            (seed_path / f"{uid}.torrent").write_bytes(file_content)
+        db.session.flush()
+    except Exception:
+        _undo_add(hash_val, dirname, title, uid)
+        raise
     logger.debug(f"Started download {title} - {uid} ({hash_val})")
     return True
 
