@@ -25,7 +25,7 @@ services:
       retries: 5
       start_period: 10s
   book_manager:
-    image: &book_manager_image littleorange666/book_manager:1.7.0
+    image: &book_manager_image littleorange666/book_manager:1.7.1
     depends_on:
       qbittorrent:
         condition: service_healthy
