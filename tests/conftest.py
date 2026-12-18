@@ -66,9 +66,15 @@ class FakeQbt:
         return items
 
     def torrents_add(self, torrent_files=None, save_path=None):
-        if self.add_result == "Ok.":
+        """`add_result` is the reply: "Ok."/"Fails." (qBittorrent < 5.2), a TorrentsAddedMetadata (5.2+),
+        or an exception to raise (5.2+ answers 409 when nothing was added)."""
+        res = self.add_result
+        if isinstance(res, Exception):
+            raise res
+        added = res == "Ok." if isinstance(res, str) else res.get("success_count", 0) > 0
+        if added:
             self.add(calculate_torrent_hash(torrent_files)).save_path = save_path
-        return self.add_result
+        return res
 
     def torrents_delete(self, delete_files=False, hashes=None):
         t = self.torrents.get((hashes or "").lower())

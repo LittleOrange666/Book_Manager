@@ -25,8 +25,9 @@ def change_qbittorrent_password(ip, port, username, temp_password, new_password)
     # Login to Web UI
     login_data = {"username": username, "password": temp_password}
     response = session.post(login_url, data=login_data)
-    if response.status_code != 200 or response.text != "Ok.":
-        raise Exception(f"Login failed: {response.text}")
+    # The body is "Ok." before qBittorrent 5.2 and empty (204) since; a session cookie is set either way.
+    if response.status_code not in (200, 204) or not any("SID" in name for name in session.cookies.keys()):
+        raise Exception(f"Login failed: {response.status_code} {response.text}")
     # qBittorrent API requires JSON payload with preferences
     payload = {"json": '{"web_ui_username":"' + username + '","web_ui_password":"' + new_password + '"}'}
     response = session.post(settings_url, data=payload)
@@ -34,7 +35,7 @@ def change_qbittorrent_password(ip, port, username, temp_password, new_password)
         raise Exception(f"Failed to change password: {response.status_code} {response.text}")
 
     print("Password changed successfully.")
-    session.get(f"http://{ip}:{port}/api/v2/auth/logout")
+    session.post(f"http://{ip}:{port}/api/v2/auth/logout")
 
 
 def create_temp_qbittorrent_container(new_password):

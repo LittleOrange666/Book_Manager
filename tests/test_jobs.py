@@ -3,6 +3,8 @@ import time
 import zipfile
 
 import pytest
+from qbittorrentapi import Conflict409Error
+from qbittorrentapi.torrents import TorrentsAddedMetadata
 
 from conftest import (ADMIN_KEY, FakeResponse, add_book, add_download, get_book, jpeg_bytes, make_book_dir,
                       make_torrent)
@@ -290,6 +292,41 @@ def test_failed_reupload_keeps_old_book(client, qbt, book_path):
     old_dir = make_book_dir(book_path, "b1_old")
     add_book(uid="b1", dirname="b1_old")
     qbt.add_result = "Fails."
+    res = upload(client, {"uid": "b1", "file": (io.BytesIO(make_torrent()), "x.torrent")})
+    assert res.status_code == 502
+    assert old_dir.exists()
+    assert get_book("b1").ready is True
+
+
+def test_upload_accepts_qbittorrent_52_json_reply(client, qbt, book_path):
+    # qBittorrent 5.2+ (Web API 2.14) answers torrents/add with JSON counts instead of "Ok.".
+    old_dir = make_book_dir(book_path, "b1_old")
+    add_book(uid="b1", dirname="b1_old")
+    qbt.add_result = TorrentsAddedMetadata(
+        {"success_count": 1, "pending_count": 0, "failure_count": 0, "added_torrent_ids": ["x"]})
+    res = upload(client, {"uid": "b1", "file": (io.BytesIO(make_torrent()), "x.torrent")})
+    assert res.status_code == 200
+    assert not old_dir.exists()
+    book = get_book("b1")
+    assert (book.ready, book.status) == (False, Status.DOWNLOADING)
+    assert book.torrent_hash.lower() in qbt.torrents
+
+
+def test_upload_accepts_qbittorrent_52_pending_reply(client, qbt):
+    qbt.add_result = TorrentsAddedMetadata({"success_count": 0, "pending_count": 1, "failure_count": 0})
+    res = upload(client, {"uid": "b1", "file": (io.BytesIO(make_torrent()), "x.torrent")})
+    assert res.status_code == 200
+    assert get_book("b1").status == Status.DOWNLOADING
+
+
+@pytest.mark.parametrize("reply", [
+    TorrentsAddedMetadata({"success_count": 0, "pending_count": 0, "failure_count": 1}),
+    Conflict409Error("nothing added"),
+])
+def test_failed_reupload_keeps_old_book_qbittorrent_52(client, qbt, book_path, reply):
+    old_dir = make_book_dir(book_path, "b1_old")
+    add_book(uid="b1", dirname="b1_old")
+    qbt.add_result = reply
     res = upload(client, {"uid": "b1", "file": (io.BytesIO(make_torrent()), "x.torrent")})
     assert res.status_code == 502
     assert old_dir.exists()

@@ -4,6 +4,7 @@ import uuid
 
 from flask import current_app
 from loguru import logger
+from qbittorrentapi import Conflict409Error, UnsupportedMediaType415Error
 
 from . import library, qbt
 from .extensions import db
@@ -26,6 +27,20 @@ def _drop_running_torrent(book: Book):
     book.torrent_hash = None
 
 
+def _add_accepted(res) -> bool:
+    """Whether a torrents_add() response means qBittorrent took the torrent.
+
+    Before qBittorrent 5.2 the Web API answers "Ok." or "Fails."; from 5.2 (Web API 2.14) it answers JSON
+    counts, which qbittorrent-api returns as TorrentsAddedMetadata. A pending add counts as accepted.
+    """
+    if isinstance(res, str):
+        return res.strip() == "Ok."
+    try:
+        return (res.get("success_count") or 0) + (res.get("pending_count") or 0) > 0
+    except AttributeError:
+        return False
+
+
 def start_download(file_content: bytes, title: str | None, uid: str, source: str | None) -> bool:
     """Add a torrent to qBittorrent and point the uid's Book at it. Returns False if qBittorrent refused it.
 
@@ -41,8 +56,12 @@ def start_download(file_content: bytes, title: str | None, uid: str, source: str
         _drop_running_torrent(book)
     dirname = new_dirname(uid)
     save_path = str(current_app.config["QBT_BOOK_PATH"] / dirname)
-    res = qbt.client().torrents_add(torrent_files=file_content, save_path=save_path)
-    if res != "Ok.":
+    try:
+        res = qbt.client().torrents_add(torrent_files=file_content, save_path=save_path)
+    except (Conflict409Error, UnsupportedMediaType415Error) as e:
+        # qBittorrent 5.2+ answers 409 when nothing was added; 415 for a torrent it cannot parse.
+        res = f"{type(e).__name__}: {e}"
+    if not _add_accepted(res):
         logger.error(f"Failed to add torrent for {title} - {uid}: {res}")
         return False
     if book is None:
